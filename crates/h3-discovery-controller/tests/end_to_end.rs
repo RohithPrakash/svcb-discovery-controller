@@ -276,10 +276,12 @@ async fn serves_the_expected_records_over_the_coredns_contract() {
     fixture
         .api
         .push_service(WatchEvent::service_added(&example_service()));
-    fixture.api.push_slice(WatchEvent::slice_added(&example_slice(
-        &[("web-0", true), ("web-1", true)],
-        "4",
-    )));
+    fixture
+        .api
+        .push_slice(WatchEvent::slice_added(&example_slice(
+            &[("web-0", true), ("web-1", true)],
+            "4",
+        )));
 
     // The expected output state, verified through a real gRPC call.
     assert_eq!(
@@ -308,7 +310,10 @@ async fn headless_records_carry_the_five_second_ttl() {
         .push_service(WatchEvent::service_added(&example_service()));
     fixture
         .api
-        .push_slice(WatchEvent::slice_added(&example_slice(&[("web-0", true)], "4")));
+        .push_slice(WatchEvent::slice_added(&example_slice(
+            &[("web-0", true)],
+            "4",
+        )));
 
     fixture
         .await_alpn("web-0.http3-backend.prod.svc.cluster.local.")
@@ -351,10 +356,12 @@ async fn scaling_down_retracts_the_departed_pod_record() {
     fixture
         .api
         .push_service(WatchEvent::service_added(&example_service()));
-    fixture.api.push_slice(WatchEvent::slice_added(&example_slice(
-        &[("web-0", true), ("web-1", true)],
-        "4",
-    )));
+    fixture
+        .api
+        .push_slice(WatchEvent::slice_added(&example_slice(
+            &[("web-0", true), ("web-1", true)],
+            "4",
+        )));
     fixture
         .await_alpn("web-1.http3-backend.prod.svc.cluster.local.")
         .await;
@@ -385,10 +392,12 @@ async fn an_endpoint_going_unready_retracts_its_record() {
     fixture
         .api
         .push_service(WatchEvent::service_added(&example_service()));
-    fixture.api.push_slice(WatchEvent::slice_added(&example_slice(
-        &[("web-0", true), ("web-1", true)],
-        "4",
-    )));
+    fixture
+        .api
+        .push_slice(WatchEvent::slice_added(&example_slice(
+            &[("web-0", true), ("web-1", true)],
+            "4",
+        )));
     fixture
         .await_alpn("web-1.http3-backend.prod.svc.cluster.local.")
         .await;
@@ -414,7 +423,10 @@ async fn deleting_a_service_retracts_every_record_it_owned() {
         .push_service(WatchEvent::service_added(&example_service()));
     fixture
         .api
-        .push_slice(WatchEvent::slice_added(&example_slice(&[("web-0", true)], "4")));
+        .push_slice(WatchEvent::slice_added(&example_slice(
+            &[("web-0", true)],
+            "4",
+        )));
     fixture
         .await_alpn("web-0.http3-backend.prod.svc.cluster.local.")
         .await;
@@ -519,7 +531,7 @@ async fn dns_resolution_stays_inside_the_one_millisecond_budget() {
 
     // Resolution is budgeted at `< 1ms`. The histogram measures only the
     // controller's own work, excluding gRPC transport, which is exactly the
-    // quantity the NFR constrains.
+    // quantity that budget constrains.
     let metrics = fixture.metrics().await;
     let under_1ms = bucket(&metrics, "0.001");
     let total = bucket(&metrics, "+Inf");

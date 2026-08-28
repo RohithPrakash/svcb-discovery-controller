@@ -303,7 +303,7 @@ mod tests {
 
     use super::*;
     use crate::derive::DEFAULT_ALPN_ANNOTATION;
-    use crate::derive::fixtures::{annotated, headless, port, example_service, service, slice};
+    use crate::derive::fixtures::{annotated, example_service, headless, port, service, slice};
     use crate::fqdn::Fqdn;
     use crate::metrics::Metrics;
     use crate::model::TtlPolicy;
@@ -426,10 +426,7 @@ mod tests {
         assert_eq!(harness.records.len(), 1);
 
         harness.delete_service(service);
-        assert!(
-            harness.records.is_empty(),
-            "removal must be instant"
-        );
+        assert!(harness.records.is_empty(), "removal must be instant");
         assert_eq!(harness.records.owner_count(), 0);
     }
 

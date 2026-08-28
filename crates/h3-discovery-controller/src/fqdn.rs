@@ -126,10 +126,10 @@ impl Fqdn {
 
     /// Removes a trailing shadow-domain label, if present.
     ///
-    /// The alternate CoreDNS configuration has the `template` interceptor append
-    /// CoreDNS `template` interceptor appends. That section's sketch uses
-    /// `trim_end_matches("h3.")`, which is wrong twice over: `trim_end_matches`
-    /// strips *repeatedly*, and it matches on bytes rather than labels, so
+    /// The alternate CoreDNS configuration has the `template` interceptor
+    /// append a `.h3.` suffix, which must be stripped before lookup. The
+    /// obvious `trim_end_matches("h3.")` is wrong twice over: it strips
+    /// *repeatedly*, and it matches on bytes rather than labels, so
     /// `foo-h3.svc.cluster.local.h3.h3.` and `…local.h3.` are mangled
     /// differently than intended. This performs a single label-wise removal.
     ///

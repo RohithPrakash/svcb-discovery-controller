@@ -1,8 +1,8 @@
 # CoreDNS configuration — ALTERNATE ("shadow domain"). NOT the default.
 #
-# Preserved so the design stays reviewable, and supported by the controller: run it with `--shadow-suffix=h3`
-# (or `H3_SHADOW_SUFFIX=h3`) and the controller strips the trailing `.h3.` label
-# before looking the name up.
+# Preserved so the design stays reviewable, and supported by the controller:
+# run it with `--shadow-suffix=h3` (or `H3_SHADOW_SUFFIX=h3`) and the controller
+# strips the trailing `.h3.` label before looking the name up.
 #
 # Known limitation
 # ----------------
@@ -68,8 +68,8 @@ data:
     # The upstream is an IP, not a name. CoreDNS's `grpc` plugin parses this
     # with `parse.HostPortOrFile`, which accepts an IP address, a `unix://`
     # socket or a resolv.conf-style file — never a DNS name. Naming the
-    # Service here fails at config-parse time with "not an
-    # IP address or file" and CoreDNS crash-loops. The address is the pinned
+    # Service here fails at config-parse time with "not an IP address or
+    # file" and CoreDNS crash-loops. The address is the pinned
     # `clusterIP` from deploy/base/service.yaml.
         grpc . 10.96.0.53:8053
     }

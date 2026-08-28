@@ -51,8 +51,8 @@ data:
     # The upstream is an IP, not a name. CoreDNS's `grpc` plugin parses this
     # with `parse.HostPortOrFile`, which accepts an IP address, a `unix://`
     # socket or a resolv.conf-style file — never a DNS name. Naming the
-    # Service here fails at config-parse time with "not an
-    # IP address or file" and CoreDNS crash-loops. The address is the pinned
+    # Service here fails at config-parse time with "not an IP address or
+    # file" and CoreDNS crash-loops. The address is the pinned
     # `clusterIP` from deploy/base/service.yaml.
         grpc . 10.96.0.53:8053
         cache 30

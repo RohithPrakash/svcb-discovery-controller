@@ -61,8 +61,8 @@ binary is unchanged.
 
 ## [0.1.0] — 2026-08-28
 
-Initial release. Implements the HTTP/3 DNS discovery controller, except the
-optional validating admission webhook.
+Initial release of the HTTP/3 DNS discovery controller. Everything in scope is
+implemented except the optional validating admission webhook.
 
 ### Added
 
@@ -70,19 +70,19 @@ optional validating admission webhook.
   and the implicit signature of a TCP and a UDP port sharing a number where the
   UDP port declares `appProtocol: h3` or `quic`. The annotation takes precedence
   so it can narrow what the ports imply.
-- **Record generation** — one `HTTPS` record per `ClusterIP` Service;
-  a base record plus one per ready endpoint for headless Services and
-  `StatefulSet`s. ALPN lists are normalised with HTTP/3 first.
-- **TTL policy** — 30s for `ClusterIP`, 5s for headless and per-pod
-  records; all configurable.
-- **Fast removal** — deletes, scale-downs and ready→unready
-  transitions retract records on the watch event, with no resync delay.
-- **gRPC data plane** — CoreDNS's `DnsService` contract, backed by a lock-striped
-  `DashMap`. No `ConfigMap` syncing.
-- **Shadow-suffix support** — `--shadow-suffix` strips a trailing
-  label before lookup, for the alternate CoreDNS configuration.
-- **CoreDNS configurations** — a `view`-plugin Corefile as the default, and the
-  a `template`/CNAME Corefile as a documented alternate.
+- **Record generation** — one `HTTPS` record per `ClusterIP` Service; a base
+  record plus one per ready endpoint for headless Services and `StatefulSet`s.
+  ALPN lists are normalised with HTTP/3 first.
+- **TTL policy** — 30s for `ClusterIP`, 5s for headless and per-pod records;
+  all configurable.
+- **Fast removal** — deletes, scale-downs and ready→unready transitions
+  retract records on the watch event, with no resync delay.
+- **gRPC data plane** — CoreDNS's `DnsService` contract, backed by a
+  lock-striped `DashMap`. No `ConfigMap` syncing.
+- **Shadow-suffix support** — `--shadow-suffix` strips a trailing label before
+  lookup, for the alternate CoreDNS configuration.
+- **CoreDNS configurations** — a `view`-plugin Corefile as the default, and a
+  `template`/CNAME Corefile as a documented alternate.
 - **Observability** — `/healthz`, `/readyz` gated on reflector sync, and
   Prometheus metrics including a latency histogram bucketed around the `< 1ms`
   resolution budget.
@@ -94,16 +94,16 @@ optional validating admission webhook.
 ### Changed
 
 - **The default CoreDNS configuration is not the shadow-domain pattern.** That
-  shadow-domain pattern has the `template` plugin answer with a bare CNAME to
-  `<name>.h3.`, and nothing chases it: CoreDNS does not chase CNAMEs across
-  server blocks, and pod stub resolvers do not chase at all. A client would
-  receive a CNAME and no `HTTPS` record. The `view` plugin routes on
-  `type() == 'HTTPS'` before the `kubernetes` plugin runs and needs no CNAME
-  chase. The shadow-domain Corefile ships as a documented alternate.
+  approach has the `template` plugin answer with a bare CNAME to `<name>.h3.`,
+  and nothing chases it: CoreDNS does not chase CNAMEs across server blocks, and
+  pod stub resolvers do not chase at all. A client would receive a CNAME and no
+  `HTTPS` record. The `view` plugin routes on `type() == 'HTTPS'` before the
+  `kubernetes` plugin runs and needs no CNAME chase. The shadow-domain Corefile
+  ships as a documented alternate.
 - **Shadow-suffix stripping is label-wise.** The obvious
-  `trim_end_matches("h3.")`, which strips repeatedly and matches on bytes rather
-  than labels, so `…local.h3.h3.` and `foo-h3.` are both mangled. A single
-  label-wise removal is used instead.
+  `trim_end_matches("h3.")` strips repeatedly and matches on bytes rather than
+  labels, so `…local.h3.h3.` and `foo-h3.` are both mangled. A single label-wise
+  removal is used instead.
 
 ### Security
 
@@ -115,10 +115,10 @@ optional validating admission webhook.
 
 ### Not implemented
 
-- **Validating admission webhook**. The validation
-  rules it describes are enforced by the controller at reconcile time — a
-  malformed annotation retracts the Service's records and is logged and counted
-  — but rejection is asynchronous rather than at admission.
+- **Validating admission webhook** (optional). Its validation rules are
+  enforced by the controller at reconcile time — a malformed annotation
+  retracts the Service's records and is logged and counted — but rejection is
+  asynchronous rather than at admission.
 
 [Unreleased]: https://github.com/rohithp/h3-discovery-controller/compare/v0.1.1...HEAD
 [0.1.1]: https://github.com/rohithp/h3-discovery-controller/compare/v0.1.0...v0.1.1

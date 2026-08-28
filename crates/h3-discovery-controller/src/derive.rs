@@ -429,7 +429,7 @@ pub(crate) mod fixtures {
 #[cfg(test)]
 mod tests {
     use super::fixtures::{
-        annotated, annotated_with, headless, port, example_service, service, slice, with_type,
+        annotated, annotated_with, example_service, headless, port, service, slice, with_type,
     };
     use super::*;
 

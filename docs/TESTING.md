@@ -131,4 +131,5 @@ returns. The dead branch was removed rather than tested.
 exactly as a workload would — nothing talks to the controller directly. It
 covers record content and TTLs for both Service types, per-pod records, that
 non-matching Services publish nothing, that `A`/`SRV` still resolve through the
-`kubernetes` plugin, that external `HTTPS` queries bypass the view block, and that scaling down retracts a pod record.
+`kubernetes` plugin, that external `HTTPS` queries bypass the view block, and
+that scaling down retracts a pod record.

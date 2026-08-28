@@ -1,5 +1,5 @@
-# The worked example: a headless HTTP/3 Service, plus the StatefulSet that gives it the `web-0`/`web-1`
-# hostnames the per-pod records are built from.
+# The worked example: a headless HTTP/3 Service, plus the StatefulSet that gives
+# it the `web-0`/`web-1` hostnames the per-pod records are built from.
 apiVersion: v1
 kind: Namespace
 metadata:
