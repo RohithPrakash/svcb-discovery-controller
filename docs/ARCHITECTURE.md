@@ -133,6 +133,20 @@ evaluated top to bottom, and the first whose expression matches handles the
 query. Routing on `type() == 'HTTPS'` diverts type-65 before the `kubernetes`
 plugin runs at all.
 
+### The upstream has to be an IP
+
+`grpc FROM TO` runs `TO` through `parse.HostPortOrFile`, which accepts an IP
+address, a `unix://` socket or a resolv.conf-style file — and rejects anything
+else with *"not an IP address or file"*, at config-parse time, so CoreDNS
+crash-loops rather than degrading. That rules out the obvious
+`grpc . h3-discovery-controller.kube-system.svc.cluster.local:8053`.
+
+The Corefile must therefore name the controller Service by address, which in
+turn means the Service needs a pinned `clusterIP` — otherwise the address would
+change on every reinstall and the Corefile would rot. `scripts/kind-up.sh`
+substitutes the allocated address so a cluster with a different service CIDR
+still works without editing the manifest.
+
 ### Why not the shadow domain
 
 The other candidate is to intercept with the `template` plugin and CNAME into a

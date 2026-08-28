@@ -9,6 +9,37 @@ a breaking change for an operator.
 
 ## [Unreleased]
 
+## [0.1.1] — 2026-08-28
+
+Deployment fixes found by running 0.1.0 on a live cluster. The controller
+binary is unchanged.
+
+### Fixed
+
+- **CoreDNS crash-looped against the shipped Corefile.** The `grpc` plugin
+  resolves its upstream with `parse.HostPortOrFile`, which requires
+  `net.ParseIP` to succeed — it accepts an IP address, a `unix://` socket or a
+  resolv.conf-style file, and never a DNS name. The obvious
+  `grpc . h3-discovery-controller.kube-system.svc.cluster.local:8053` is
+  rejected at config-parse time with *"not an IP address or file"*. The
+  controller Service now has a pinned `clusterIP` and both Corefiles address it
+  by IP; `scripts/kind-up.sh` substitutes the allocated address so the setup
+  also works on a cluster with a different service CIDR.
+- **The `view` expression's regex was under-escaped.** The Caddyfile lexer
+  consumes one level of escaping inside a quoted token before expr-lang sees
+  it, so `'\.svc\.cluster\.local\.$'` reached the matcher as `.svc.cluster.local.$`
+  — where each `.` matches any character, silently widening the match.
+  Backslashes are now doubled, as the `view` plugin documents.
+- **The container build failed on its dependency-cache layer.** The stub
+  `build.rs` and `lib.rs` used to warm the layer had no doc comments, which
+  does not compile under the workspace's own `missing_docs` lint.
+- **`scripts/e2e.sh` asserted two things incorrectly.** It required an exact
+  TTL, which cannot hold once CoreDNS has cached the answer and begun
+  decrementing it; and it looked for an empty response or NXDOMAIN to detect a
+  retracted record, when the correct — and intended — reply is NOERROR/NODATA
+  carrying an SOA. Both assertions now match the designed behaviour.
+
+
 ## [0.1.0] — 2026-08-28
 
 Initial release. Implements the HTTP/3 DNS discovery controller, except the
@@ -70,5 +101,6 @@ optional validating admission webhook.
   malformed annotation retracts the Service's records and is logged and counted
   — but rejection is asynchronous rather than at admission.
 
-[Unreleased]: https://github.com/rohithp/h3-discovery-controller/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/rohithp/h3-discovery-controller/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/rohithp/h3-discovery-controller/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/rohithp/h3-discovery-controller/releases/tag/v0.1.0
