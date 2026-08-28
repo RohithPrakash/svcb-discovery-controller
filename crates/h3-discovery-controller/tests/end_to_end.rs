@@ -133,10 +133,13 @@ fn alpn_of(message: &Message) -> Option<Vec<String>> {
     })
 }
 
-/// Reserves and immediately releases a port, returning its number.
+/// Reserves a port by binding it, reading the number, and closing it.
 ///
-/// A small race remains between release and rebind, but it is far less flaky
-/// than a fixed port in a suite that runs tests concurrently.
+/// There is a window between the close and the real server's bind. Nothing in
+/// this suite can lose that race, because `.config/nextest.toml` runs this
+/// binary's tests one at a time — nextest gives every test its own process, so
+/// no in-process registry could coordinate them, and the ports handed out to
+/// two concurrent tests really did collide.
 async fn free_port() -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -666,11 +669,18 @@ async fn the_shipped_binary_starts_from_a_kubeconfig_and_serves_probes() {
         .expect("spawn the controller binary");
 
     let http = format!("http://127.0.0.1:{http_port}");
-    await_until_async("the spawned binary to report ready", || {
-        let url = format!("{http}/readyz");
-        async move { get_status(&url).await == Some(200) }
-    })
-    .await;
+    for attempt in 0..500_u32 {
+        // Check for an early exit first: a crashed child would otherwise show up
+        // only as a readiness timeout, hiding the actual reason.
+        if let Some(status) = child.try_wait().expect("poll the controller") {
+            panic!("the controller exited during startup with {status:?}");
+        }
+        if get_status(&format!("{http}/readyz")).await == Some(200) {
+            break;
+        }
+        assert!(attempt < 499, "the spawned binary never reported ready");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 
     assert_eq!(get_status(&format!("{http}/healthz")).await, Some(200));
 

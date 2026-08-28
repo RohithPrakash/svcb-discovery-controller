@@ -27,6 +27,24 @@ the controller is stubbed. One test goes further and spawns the compiled binary
 as a subprocess with a `KUBECONFIG`, then terminates it with `SIGTERM` — which
 covers `main`, argument parsing, `Client::try_default` and graceful shutdown.
 
+## Why the end-to-end tests run one at a time
+
+`.config/nextest.toml` puts the `end_to_end` binary in a single-threaded test
+group. Each of its tests starts a controller and a fake API server on ephemeral
+ports, and a port is reserved by binding it, reading the number and closing it —
+so there is a window before the real server binds for real.
+
+Nextest gives every test its own process, which means no in-process registry can
+coordinate the allocation; two concurrently running tests really were handed the
+same port, and the loser's controller exited with a bind error. That surfaced
+only as *"timed out waiting for the controller to report ready"*, in a different
+test each time, at roughly one run in four.
+
+Serialising costs about a second — the suite goes from 0.19s to 1.24s — and the
+unit tests still run fully parallel. The tests also now poll `Child::try_wait`
+while waiting for readiness, so a controller that dies during startup reports
+its exit status instead of timing out silently.
+
 ## Why a fake API server rather than mocks
 
 `tests/common/mod.rs` implements the four list/watch endpoints the controller

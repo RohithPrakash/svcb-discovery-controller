@@ -9,6 +9,17 @@ a breaking change for an operator.
 
 ## [Unreleased]
 
+### Fixed
+
+- The end-to-end tests were intermittently flaky — roughly one run in four, in a
+  different test each time. Each starts a controller on a port reserved by
+  binding, reading the number and closing it, and nextest runs every test in its
+  own process, so two concurrent tests could be handed the same port; the loser's
+  controller exited with a bind error and the test reported only a readiness
+  timeout. The `end_to_end` binary now runs single-threaded via
+  `.config/nextest.toml`, and the tests detect a controller that exits during
+  startup instead of waiting out the timeout.
+
 ### Security
 
 - The example `StatefulSet` in `deploy/examples/` now carries the same hardened
