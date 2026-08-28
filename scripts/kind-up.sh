@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+#
+# Creates the kind cluster, builds the controller image, loads it, patches
+# CoreDNS and deploys everything. Idempotent: safe to re-run to pick up a code
+# change.
+set -euo pipefail
+
+readonly CLUSTER="${CLUSTER:-h3-discovery}"
+readonly IMAGE="${IMAGE:-ghcr.io/rohithp/h3-discovery-controller:0.1.0}"
+readonly ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+
+require() {
+    command -v "$1" >/dev/null 2>&1 || {
+        echo "error: $1 is required but not installed" >&2
+        exit 1
+    }
+}
+
+require kind
+require kubectl
+require docker
+
+if kind get clusters 2>/dev/null | grep -qx "${CLUSTER}"; then
+    log "cluster ${CLUSTER} already exists"
+else
+    log "creating kind cluster ${CLUSTER}"
+    kind create cluster --config "${ROOT}/scripts/kind-config.yaml" --wait 120s
+fi
+
+log "building ${IMAGE}"
+docker build --tag "${IMAGE}" "${ROOT}"
+
+log "loading the image into kind"
+kind load docker-image "${IMAGE}" --name "${CLUSTER}"
+
+log "deploying the controller"
+kubectl --context "kind-${CLUSTER}" apply --kustomize "${ROOT}/deploy/base"
+
+log "patching CoreDNS (view plugin)"
+kubectl --context "kind-${CLUSTER}" apply -f "${ROOT}/deploy/coredns/corefile-view.yaml"
+kubectl --context "kind-${CLUSTER}" -n kube-system rollout restart deployment/coredns
+
+log "waiting for rollouts"
+kubectl --context "kind-${CLUSTER}" -n kube-system rollout status \
+    deployment/h3-discovery-controller --timeout=180s
+kubectl --context "kind-${CLUSTER}" -n kube-system rollout status \
+    deployment/coredns --timeout=180s
+
+log "applying the example workload"
+kubectl --context "kind-${CLUSTER}" apply -f "${ROOT}/deploy/examples/http3-backend.yaml"
+kubectl --context "kind-${CLUSTER}" -n prod rollout status statefulset/web --timeout=180s
+
+log "ready — run scripts/e2e.sh to verify"
