@@ -1,0 +1,8 @@
+# Pinned so that CI, the container build and local development all agree.
+# `llvm-tools` backs `cargo llvm-cov`; the musl target backs the static release
+# binary that ships in a `distroless/static` image.
+[toolchain]
+channel = "1.98.0"
+components = ["clippy", "rustfmt", "llvm-tools"]
+targets = ["x86_64-unknown-linux-musl"]
+profile = "minimal"

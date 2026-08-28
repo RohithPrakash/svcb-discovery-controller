@@ -1,0 +1,18 @@
+/target
+**/*.rs.bk
+
+# Coverage artefacts
+/lcov.info
+/coverage/
+*.profraw
+*.profdata
+
+# Security scan output
+/sbom.cdx.json
+/trivy-*.json
+
+# Editor and OS noise
+.idea/
+.vscode/
+*.swp
+.DS_Store

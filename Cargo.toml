@@ -1,0 +1,74 @@
+[workspace]
+members = ["crates/h3-discovery-controller"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "Apache-2.0"
+repository = "https://github.com/rohithp/h3-discovery-controller"
+authors = ["Rohith P"]
+
+[workspace.dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+clap = { version = "4.6.6", features = ["derive", "env"] }
+dashmap = "6.2.1"
+futures = "0.3.34"
+hickory-proto = { version = "0.26.1", default-features = false, features = ["std"] }
+# Pinned to an explicit API version rather than `latest`: `latest` silently
+# retargets on a k8s-openapi patch bump, which can change field optionality and
+# break the build. v1_36 matches the node image shipped by kind v0.32.
+k8s-openapi = { version = "0.28.0", features = ["v1_36"] }
+# `ring` is not optional here: it selects rustls's crypto provider. kube enables
+# it via its own default features, which are off, so without it rustls panics at
+# the first TLS handshake with "could not determine the process-level
+# CryptoProvider from crate features".
+kube = { version = "4.2.0", default-features = false, features = ["client", "ring", "runtime", "rustls-tls"] }
+prost = "0.14.4"
+thiserror = "2.0.20"
+tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-stream = "0.1.17"
+tonic = { version = "0.14.6", default-features = false, features = ["codegen", "router", "server", "transport"] }
+tonic-prost = "0.14.6"
+tonic-prost-build = "0.14.6"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+
+# Dev-only
+http-body-util = "0.1.3"
+serde_json = "1.0.151"
+tower = { version = "0.5.3", features = ["util"] }
+
+# Lints applied to every workspace member. The controller is a network-facing,
+# always-on component: panics are outages, so the `unwrap`/`expect`/`panic`
+# family is denied in non-test code and every fallible path must go through
+# `crate::error::Error`.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+missing_debug_implementations = "deny"
+unreachable_pub = "deny"
+rust_2018_idioms = { level = "deny", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+cargo = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+# Transitive duplicates are outside our control and are gated by `cargo deny`
+# instead, which can distinguish benign skew from a real problem.
+multiple_crate_versions = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

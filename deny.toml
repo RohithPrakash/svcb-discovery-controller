@@ -1,0 +1,64 @@
+# cargo-deny configuration.
+#
+# Four independent gates, all enforced in CI:
+#   advisories — known vulnerabilities and unmaintained crates (RustSec)
+#   licenses   — only permissive licences we can ship
+#   bans       — duplicate and unwanted dependencies
+#   sources    — crates may only come from crates.io
+
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+# No blanket ignores. An advisory that genuinely does not apply must be listed
+# here individually, with a comment saying why and who decided.
+ignore = []
+
+[licenses]
+version = 2
+# Permissive licences only. Anything copyleft would change the terms under which
+# the container image can be distributed, so it must be an explicit decision
+# rather than something that arrives with a transitive bump.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.93
+
+[[licenses.clarify]]
+name = "ring"
+# ring's LICENSE file bundles several notices; the code is ISC/MIT/OpenSSL and
+# is distributed under terms equivalent to ISC for our purposes.
+expression = "ISC AND MIT AND OpenSSL"
+license-files = [{ path = "LICENSE", hash = 0xbd0e_ed23 }]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# `unsafe_code` is forbidden in our own crate, but these are the crates whose
+# presence would signal a dependency we did not intend to take on.
+deny = [
+    # An accidental OpenSSL link would break the static musl build and add a
+    # large native attack surface; rustls + ring is the intended path.
+    { name = "openssl" },
+    { name = "openssl-sys" },
+    { name = "native-tls" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

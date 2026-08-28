@@ -1,0 +1,29 @@
+# Domain nouns that are correctly spelled in mixed case and should not be
+# flagged by `clippy::doc_markdown`. The trailing ".." keeps Clippy's own
+# default list in effect.
+doc-valid-idents = [
+    "ALPN",
+    "AliasMode",
+    "ClusterIP",
+    "ConfigMap",
+    "CoreDNS",
+    "DashMap",
+    "EndpointSlice",
+    "EndpointSlices",
+    "ExternalName",
+    "HTTPS",
+    "NODATA",
+    "NXDOMAIN",
+    "ServiceMode",
+    "SocketLB",
+    "StatefulSet",
+    "StatefulSets",
+    "SvcParam",
+    "SvcParams",
+    "SvcPriority",
+    "..",
+]
+
+# The controller is a long-lived daemon; a panic is an outage. Keep the bar for
+# accidental blocking and allocation-in-a-loop patterns high.
+too-many-arguments-threshold = 6

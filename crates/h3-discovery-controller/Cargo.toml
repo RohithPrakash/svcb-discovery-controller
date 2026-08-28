@@ -1,0 +1,43 @@
+[package]
+name = "h3-discovery-controller"
+description = "Kubernetes controller that generates DNS HTTPS (RFC 9460) records for HTTP/3 Services and serves them to CoreDNS over gRPC"
+readme = "../../README.md"
+keywords = ["kubernetes", "dns", "http3", "quic", "coredns"]
+categories = ["network-programming"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+clap.workspace = true
+dashmap.workspace = true
+futures.workspace = true
+hickory-proto.workspace = true
+k8s-openapi.workspace = true
+kube.workspace = true
+prost.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+
+[dev-dependencies]
+http-body-util.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["full"] }
+tokio-stream.workspace = true
+# The `channel` feature is dev-only: the shipped binary is a gRPC server, never
+# a client. Resolver v3 keeps dev-dependency features out of the release build.
+tonic = { version = "0.14.6", features = ["channel"] }
+tower.workspace = true
