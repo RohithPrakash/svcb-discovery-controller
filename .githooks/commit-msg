@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+#
+# Rejects commit messages that do not follow Conventional Commits.
+#
+# Enable with:  git config core.hooksPath .githooks
+set -euo pipefail
+
+exec "$(git rev-parse --show-toplevel)/scripts/check-commit-message.sh" --file "$1"

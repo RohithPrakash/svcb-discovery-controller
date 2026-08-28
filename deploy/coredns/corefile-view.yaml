@@ -1,0 +1,70 @@
+# CoreDNS configuration — DEFAULT (`view` plugin).
+#
+# Why a separate server block at all
+# ----------------------------------
+# The `kubernetes` plugin does not answer type-65 (HTTPS) queries, and it does
+# not fall through for them either. In `plugin/kubernetes/handler.go`, an HTTPS
+# query lands in the `default:` arm, which performs a fake `A` lookup purely to
+# distinguish NODATA from NXDOMAIN. When the Service exists, `records` is empty
+# and the handler returns `BackendError(..., RcodeSuccess, ...)` — an
+# authoritative NODATA that ends the plugin chain *without* consulting
+# `fallthrough`. So adding `fallthrough` to the `kubernetes` plugin does not
+# help: the query never reaches a later plugin.
+#
+# The `view` plugin solves this at the level above. Server blocks that share a
+# zone and port are evaluated top to bottom, and the first block whose view
+# expression matches handles the query. Routing on `type() == 'HTTPS'` sends
+# type-65 queries to the controller and leaves every other type on the normal
+# path, before the `kubernetes` plugin ever runs.
+#
+# Applying
+# --------
+#   kubectl -n kube-system apply -f corefile-view.yaml
+#   kubectl -n kube-system rollout restart deployment/coredns
+#
+# The `reload` plugin also picks the change up within ~30s on its own.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: coredns
+  namespace: kube-system
+data:
+  Corefile: |
+    # BLOCK 1: HTTP/3 discovery.
+    #
+    # Must come first — an unfiltered block declared before a filtered one
+    # shadows it, because the catch-all matches every query.
+    #
+    # The expression is scoped to `svc.cluster.local` as well as to the type, so
+    # that HTTPS queries for external names never enter this block
+    # and fall through to `forward` in BLOCK 2 as they should.
+    .:53 {
+        errors
+        view h3 {
+            expr type() == 'HTTPS' && name() matches '\.svc\.cluster\.local\.$'
+        }
+        grpc . h3-discovery-controller.kube-system.svc.cluster.local:8053
+        cache 30
+    }
+
+    # BLOCK 2: everything else — the stock cluster configuration, unmodified.
+    .:53 {
+        errors
+        health {
+            lameduck 5s
+        }
+        ready
+        kubernetes cluster.local in-addr.arpa ip6.arpa {
+            pods insecure
+            fallthrough in-addr.arpa ip6.arpa
+            ttl 30
+        }
+        prometheus :9153
+        forward . /etc/resolv.conf {
+            max_concurrent 1000
+        }
+        cache 30
+        loop
+        reload
+        loadbalance
+    }

@@ -1,0 +1,27 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: kube-system
+
+# `labels` with `includeSelectors: false`, not `commonLabels`. `commonLabels`
+# injects into `spec.selector.matchLabels`, which is immutable on a Deployment —
+# so adding or renaming a common label later would make the upgrade fail with
+# "field is immutable" and require deleting the Deployment. Selectors are set
+# explicitly in the manifests and stay minimal.
+labels:
+  - includeSelectors: false
+    pairs:
+      app.kubernetes.io/name: h3-discovery-controller
+      app.kubernetes.io/part-of: h3-discovery
+      app.kubernetes.io/version: 0.1.0
+      app.kubernetes.io/managed-by: kustomize
+
+resources:
+  - rbac.yaml
+  - deployment.yaml
+  - service.yaml
+  - networkpolicy.yaml
+
+images:
+  - name: ghcr.io/rohithp/h3-discovery-controller
+    newTag: 0.1.0

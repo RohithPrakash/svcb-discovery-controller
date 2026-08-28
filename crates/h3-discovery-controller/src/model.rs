@@ -1,0 +1,206 @@
+//! The data the controller publishes, and the identity of what owns it.
+
+use std::fmt;
+
+use crate::alpn::AlpnList;
+use crate::fqdn::Fqdn;
+
+/// Identifies the Service a set of records was derived from.
+///
+/// Every record in the store is owned by exactly one Service. Deleting a
+/// Service, or having it stop matching the HTTP/3 signature, retracts precisely
+/// the records carrying its key — see [`crate::state::RecordStore::apply`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OwnerKey {
+    /// The Service's namespace.
+    pub namespace: String,
+    /// The Service's name.
+    pub name: String,
+}
+
+impl OwnerKey {
+    /// Creates an owner key from a namespace and name.
+    pub fn new(namespace: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            namespace: namespace.into(),
+            name: name.into(),
+        }
+    }
+}
+
+impl fmt::Display for OwnerKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.namespace, self.name)
+    }
+}
+
+/// Which flavour of record an entry is, which fixes its TTL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RecordKind {
+    /// The record for a `ClusterIP` Service.
+    ///
+    /// Backed by a stable virtual IP, so a long TTL is safe.
+    ClusterIp,
+
+    /// The base record for a headless (`clusterIP: None`) Service.
+    ///
+    /// Shares the short TTL of its endpoints: the set of pods behind it turns
+    /// over, so a client that caches for 30s can hold a stale view.
+    Headless,
+
+    /// A per-endpoint record for one ready pod behind a headless Service.
+    Endpoint,
+}
+
+impl RecordKind {
+    /// Returns the TTL for this kind under `policy`.
+    #[must_use]
+    pub fn ttl(self, policy: &TtlPolicy) -> u32 {
+        match self {
+            Self::ClusterIp => policy.cluster_ip,
+            Self::Headless | Self::Endpoint => policy.headless,
+        }
+    }
+
+    /// Returns a short label for logs and metrics.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ClusterIp => "cluster_ip",
+            Self::Headless => "headless",
+            Self::Endpoint => "endpoint",
+        }
+    }
+}
+
+/// The TTLs applied to generated records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TtlPolicy {
+    /// TTL for `ClusterIP` Service records. Defaults to 30 seconds.
+    pub cluster_ip: u32,
+    /// TTL for headless and per-endpoint records. Defaults to 5 seconds, which
+    /// bounds how long a client can hold a record for a pod that has restarted.
+    pub headless: u32,
+}
+
+impl Default for TtlPolicy {
+    fn default() -> Self {
+        Self {
+            cluster_ip: 30,
+            headless: 5,
+        }
+    }
+}
+
+/// One published `HTTPS` (RFC 9460 type 65) record.
+///
+/// Always emitted in ServiceMode with priority 1 and a `.` target, i.e.
+/// `<name> <ttl> IN HTTPS 1 . alpn="…"`. A `.` target means "the owner name",
+/// which is what we want: the HTTP/3 endpoint is reached at the same name and
+/// port that the `A`/`AAAA` and `SRV` records already describe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct H3Record {
+    /// The advertised protocols, HTTP/3 first.
+    pub alpn: AlpnList,
+    /// The record's TTL in seconds.
+    pub ttl: u32,
+    /// Which flavour of record this is.
+    pub kind: RecordKind,
+}
+
+impl H3Record {
+    /// Creates a record of `kind` advertising `alpn`, with the TTL from `policy`.
+    #[must_use]
+    pub fn new(alpn: AlpnList, kind: RecordKind, policy: &TtlPolicy) -> Self {
+        Self {
+            alpn,
+            ttl: kind.ttl(policy),
+            kind,
+        }
+    }
+}
+
+impl fmt::Display for H3Record {
+    /// Renders the zone-file presentation form.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} IN HTTPS 1 . alpn=\"{}\"", self.ttl, self.alpn)
+    }
+}
+
+/// The complete set of records derived from one Service.
+///
+/// A `BTreeMap` rather than a `HashMap` so that diffs, logs and test assertions
+/// are deterministically ordered.
+pub type RecordSet = std::collections::BTreeMap<Fqdn, H3Record>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn alpn() -> AlpnList {
+        AlpnList::parse("h3,h2").unwrap()
+    }
+
+    #[test]
+    fn default_ttls_are_thirty_and_five() {
+        let policy = TtlPolicy::default();
+        assert_eq!(policy.cluster_ip, 30);
+        assert_eq!(policy.headless, 5);
+    }
+
+    #[test]
+    fn ttl_is_selected_by_record_kind() {
+        let policy = TtlPolicy::default();
+        assert_eq!(RecordKind::ClusterIp.ttl(&policy), 30);
+        assert_eq!(RecordKind::Headless.ttl(&policy), 5);
+        assert_eq!(RecordKind::Endpoint.ttl(&policy), 5);
+    }
+
+    #[test]
+    fn ttl_policy_is_configurable() {
+        let policy = TtlPolicy {
+            cluster_ip: 120,
+            headless: 1,
+        };
+        assert_eq!(RecordKind::ClusterIp.ttl(&policy), 120);
+        assert_eq!(RecordKind::Endpoint.ttl(&policy), 1);
+    }
+
+    #[test]
+    fn record_renders_the_zone_file_presentation_form() {
+        let record = H3Record::new(alpn(), RecordKind::ClusterIp, &TtlPolicy::default());
+        assert_eq!(record.to_string(), "30 IN HTTPS 1 . alpn=\"h3,h2\"");
+
+        let endpoint = H3Record::new(alpn(), RecordKind::Endpoint, &TtlPolicy::default());
+        assert_eq!(endpoint.to_string(), "5 IN HTTPS 1 . alpn=\"h3,h2\"");
+    }
+
+    #[test]
+    fn record_kinds_have_stable_labels() {
+        assert_eq!(RecordKind::ClusterIp.as_str(), "cluster_ip");
+        assert_eq!(RecordKind::Headless.as_str(), "headless");
+        assert_eq!(RecordKind::Endpoint.as_str(), "endpoint");
+    }
+
+    #[test]
+    fn owner_keys_display_as_namespace_slash_name() {
+        let owner = OwnerKey::new("prod", "http3-backend");
+        assert_eq!(owner.to_string(), "prod/http3-backend");
+        assert_eq!(owner, OwnerKey::new("prod".to_owned(), "http3-backend"));
+        assert_ne!(owner, OwnerKey::new("dev", "http3-backend"));
+    }
+
+    #[test]
+    fn owner_keys_order_by_namespace_then_name() {
+        assert!(OwnerKey::new("a", "z") < OwnerKey::new("b", "a"));
+        assert!(OwnerKey::new("a", "a") < OwnerKey::new("a", "b"));
+    }
+
+    #[test]
+    fn records_compare_by_value() {
+        let policy = TtlPolicy::default();
+        let a = H3Record::new(alpn(), RecordKind::ClusterIp, &policy);
+        assert_eq!(a.clone(), a);
+        assert_ne!(a, H3Record::new(alpn(), RecordKind::Headless, &policy));
+    }
+}
