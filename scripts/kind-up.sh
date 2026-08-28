@@ -6,7 +6,7 @@
 set -euo pipefail
 
 readonly CLUSTER="${CLUSTER:-h3-discovery}"
-readonly IMAGE="${IMAGE:-ghcr.io/rohithp/h3-discovery-controller:0.1.0}"
+readonly IMAGE="${IMAGE:-ghcr.io/rohithp/h3-discovery-controller:0.1.1}"
 readonly ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
@@ -38,8 +38,18 @@ kind load docker-image "${IMAGE}" --name "${CLUSTER}"
 log "deploying the controller"
 kubectl --context "kind-${CLUSTER}" apply --kustomize "${ROOT}/deploy/base"
 
+# The `grpc` plugin only accepts an IP upstream, so the Corefile has to carry
+# the controller Service's address literally. It is pinned in service.yaml, but
+# substituting the address the cluster actually allocated keeps this working on
+# a cluster with a different service CIDR.
+CLUSTER_IP="$(kubectl --context "kind-${CLUSTER}" -n kube-system get svc \
+    h3-discovery-controller -o jsonpath='{.spec.clusterIP}')"
+log "controller Service is at ${CLUSTER_IP}"
+
 log "patching CoreDNS (view plugin)"
-kubectl --context "kind-${CLUSTER}" apply -f "${ROOT}/deploy/coredns/corefile-view.yaml"
+sed "s|grpc \. [0-9.]*:8053|grpc . ${CLUSTER_IP}:8053|" \
+    "${ROOT}/deploy/coredns/corefile-view.yaml" \
+    | kubectl --context "kind-${CLUSTER}" apply -f -
 kubectl --context "kind-${CLUSTER}" -n kube-system rollout restart deployment/coredns
 
 log "waiting for rollouts"
