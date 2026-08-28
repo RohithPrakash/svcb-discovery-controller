@@ -9,6 +9,14 @@ a breaking change for an operator.
 
 ## [Unreleased]
 
+### Security
+
+- The example `StatefulSet` in `deploy/examples/` now carries the same hardened
+  security context as the controller — non-root, read-only root filesystem, all
+  capabilities dropped, `RuntimeDefault` seccomp. Trivy's misconfiguration
+  scanner flagged it, and an example manifest gets copied, so it should not be
+  the thing that teaches someone to ship a default security context.
+
 ## [0.1.1] — 2026-08-28
 
 Deployment fixes found by running 0.1.0 on a live cluster. The controller
