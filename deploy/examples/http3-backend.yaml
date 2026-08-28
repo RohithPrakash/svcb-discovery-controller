@@ -1,0 +1,96 @@
+# The worked example: a headless HTTP/3 Service, plus the StatefulSet that gives it the `web-0`/`web-1`
+# hostnames the per-pod records are built from.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: prod
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: http3-backend
+  namespace: prod
+  annotations:
+    dns.k8s.io/alpn: "h3,h2"
+spec:
+  clusterIP: None
+  selector:
+    app: web
+  ports:
+    - name: https-tcp
+      port: 443
+      targetPort: 8443
+      protocol: TCP
+      appProtocol: h2
+    - name: https-udp
+      port: 443
+      targetPort: 8443
+      protocol: UDP
+      appProtocol: h3
+---
+# The same Service shape without the annotation, matched by the implicit port
+# signature alone. Backed by a ClusterIP, so it gets the 30s TTL.
+apiVersion: v1
+kind: Service
+metadata:
+  name: implicit-h3
+  namespace: prod
+spec:
+  selector:
+    app: web
+  ports:
+    - name: https-tcp
+      port: 443
+      targetPort: 8443
+      protocol: TCP
+      appProtocol: h2
+    - name: https-udp
+      port: 443
+      targetPort: 8443
+      protocol: UDP
+      appProtocol: h3
+---
+# A control: no annotation, no HTTP/3 port pair. Must never get an HTTPS record.
+apiVersion: v1
+kind: Service
+metadata:
+  name: plain-http
+  namespace: prod
+spec:
+  selector:
+    app: web
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8443
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: web
+  namespace: prod
+spec:
+  serviceName: http3-backend
+  replicas: 2
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      terminationGracePeriodSeconds: 2
+      containers:
+        # The controller derives records from the Service and EndpointSlice
+        # objects, never from the pods themselves, so any image that stays up
+        # and reports ready will do. `pause` keeps the example dependency-free.
+        - name: app
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests:
+              cpu: 5m
+              memory: 8Mi
+            limits:
+              memory: 16Mi

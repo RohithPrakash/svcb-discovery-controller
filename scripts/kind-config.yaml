@@ -1,0 +1,13 @@
+# Two nodes so the topology spread constraint and the PodDisruptionBudget are
+# exercised rather than trivially satisfied.
+#
+# This cluster runs the default kube-proxy. Production targets Cilium as a full
+# kube-proxy replacement for the QUIC data path; that affects how UDP packets
+# reach a pod, not how DNS records are derived or served, so the controller and
+# its CoreDNS integration are fully exercised here. See docs/CILIUM.md.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: h3-discovery
+nodes:
+  - role: control-plane
+  - role: worker

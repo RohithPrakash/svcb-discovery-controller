@@ -1,0 +1,74 @@
+# Changelog
+
+All notable changes to this project are documented here.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
+this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+See [CONTRIBUTING.md](CONTRIBUTING.md#versioning--semver-20) for what counts as
+a breaking change for an operator.
+
+## [Unreleased]
+
+## [0.1.0] — 2026-08-28
+
+Initial release. Implements the HTTP/3 DNS discovery controller, except the
+optional validating admission webhook.
+
+### Added
+
+- **Trigger detection** — the explicit `dns.k8s.io/alpn` annotation,
+  and the implicit signature of a TCP and a UDP port sharing a number where the
+  UDP port declares `appProtocol: h3` or `quic`. The annotation takes precedence
+  so it can narrow what the ports imply.
+- **Record generation** — one `HTTPS` record per `ClusterIP` Service;
+  a base record plus one per ready endpoint for headless Services and
+  `StatefulSet`s. ALPN lists are normalised with HTTP/3 first.
+- **TTL policy** — 30s for `ClusterIP`, 5s for headless and per-pod
+  records; all configurable.
+- **Fast removal** — deletes, scale-downs and ready→unready
+  transitions retract records on the watch event, with no resync delay.
+- **gRPC data plane** — CoreDNS's `DnsService` contract, backed by a lock-striped
+  `DashMap`. No `ConfigMap` syncing.
+- **Shadow-suffix support** — `--shadow-suffix` strips a trailing
+  label before lookup, for the alternate CoreDNS configuration.
+- **CoreDNS configurations** — a `view`-plugin Corefile as the default, and the
+  a `template`/CNAME Corefile as a documented alternate.
+- **Observability** — `/healthz`, `/readyz` gated on reflector sync, and
+  Prometheus metrics including a latency histogram bucketed around the `< 1ms`
+  resolution budget.
+- **Deployment** — Kustomize base with least-privilege RBAC, a hardened pod
+  security context, a `NetworkPolicy` and a `PodDisruptionBudget`.
+- **Supply chain** — `cargo deny`, `cargo audit` and Trivy in CI, with a
+  CycloneDX SBOM per build.
+
+### Changed
+
+- **The default CoreDNS configuration is not the shadow-domain pattern.** That
+  shadow-domain pattern has the `template` plugin answer with a bare CNAME to
+  `<name>.h3.`, and nothing chases it: CoreDNS does not chase CNAMEs across
+  server blocks, and pod stub resolvers do not chase at all. A client would
+  receive a CNAME and no `HTTPS` record. The `view` plugin routes on
+  `type() == 'HTTPS'` before the `kubernetes` plugin runs and needs no CNAME
+  chase. The shadow-domain Corefile ships as a documented alternate.
+- **Shadow-suffix stripping is label-wise.** The obvious
+  `trim_end_matches("h3.")`, which strips repeatedly and matches on bytes rather
+  than labels, so `…local.h3.h3.` and `foo-h3.` are both mangled. A single
+  label-wise removal is used instead.
+
+### Security
+
+- Static musl binary on `distroless/static:nonroot`; rustls with `ring`, so
+  nothing links OpenSSL.
+- `#![forbid(unsafe_code)]`; `unwrap`, `expect`, `panic!` and slice indexing are
+  denied outside tests.
+- RBAC is `list`/`watch` only, with no write verbs anywhere.
+
+### Not implemented
+
+- **Validating admission webhook**. The validation
+  rules it describes are enforced by the controller at reconcile time — a
+  malformed annotation retracts the Service's records and is logged and counted
+  — but rejection is asynchronous rather than at admission.
+
+[Unreleased]: https://github.com/rohithp/h3-discovery-controller/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/rohithp/h3-discovery-controller/releases/tag/v0.1.0

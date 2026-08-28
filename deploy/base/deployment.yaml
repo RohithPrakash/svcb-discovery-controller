@@ -1,0 +1,113 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: h3-discovery-controller
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/name: h3-discovery-controller
+    app.kubernetes.io/component: controller
+spec:
+  # Two replicas, and deliberately *not* leader-elected. The controller holds no
+  # leases and writes nothing to the cluster: each replica independently derives
+  # the same records from the same watch stream. Running both active halves the
+  # blast radius of a restart, and CoreDNS load-balances across them.
+  replicas: 2
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: h3-discovery-controller
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: h3-discovery-controller
+        app.kubernetes.io/component: controller
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: /metrics
+    spec:
+      serviceAccountName: h3-discovery-controller
+      # DNS resolution for this pod must not depend on the DNS path it serves.
+      dnsPolicy: Default
+      priorityClassName: system-cluster-critical
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: h3-discovery-controller
+      containers:
+        - name: controller
+          image: ghcr.io/rohithp/h3-discovery-controller:0.1.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - --cluster-domain=cluster.local
+            - --grpc-addr=0.0.0.0:8053
+            - --http-addr=0.0.0.0:8080
+          env:
+            - name: H3_LOG_FORMAT
+              value: json
+            - name: H3_LOG_FILTER
+              value: info
+          ports:
+            - name: grpc
+              containerPort: 8053
+              protocol: TCP
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          # Liveness only checks the process is serving. Readiness additionally
+          # requires both reflector caches to have listed, so CoreDNS is never
+          # routed to a replica that would answer NODATA for records it simply
+          # has not learned yet.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
+          startupProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 2
+            failureThreshold: 30
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              # No CPU limit on purpose: throttling a component on the DNS hot
+              # path would turn a busy moment into cluster-wide latency. The
+              # memory limit is a real bound — the record store is the only
+              # thing that grows, and it grows with the number of HTTP/3
+              # Services, not with traffic.
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            privileged: false
+            capabilities:
+              drop: ["ALL"]

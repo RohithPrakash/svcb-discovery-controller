@@ -1,0 +1,22 @@
+// Wire contract for the CoreDNS `grpc` plugin.
+//
+// Reproduced verbatim from https://github.com/coredns/coredns/blob/master/pb/dns.proto
+// (Apache-2.0). CoreDNS acts as the gRPC *client*: it serialises the incoming DNS
+// query to wire format, ships it in `DnsPacket.msg`, and expects a wire-format DNS
+// response back in the same shape.
+
+syntax = "proto3";
+
+package coredns.dns;
+
+// A DNS message in RFC 1035 wire format.
+message DnsPacket {
+  // The serialised DNS message.
+  bytes msg = 1;
+}
+
+// The service CoreDNS's `grpc` plugin proxies to.
+service DnsService {
+  // Resolve a single DNS query.
+  rpc Query(DnsPacket) returns (DnsPacket);
+}
