@@ -11,6 +11,9 @@
 /sbom.cdx.json
 /trivy-*.json
 
+# Local-only source notes; never committed.
+/product.md
+
 # Editor and OS noise
 .idea/
 .vscode/
