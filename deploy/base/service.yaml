@@ -1,0 +1,36 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: h3-discovery-controller
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/name: h3-discovery-controller
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: h3-discovery-controller
+  ports:
+    - name: grpc
+      port: 8053
+      targetPort: grpc
+      protocol: TCP
+      # gRPC is HTTP/2 over TCP. This Service is deliberately *not* annotated
+      # for HTTP/3 discovery: the controller does not serve HTTP/3, and giving
+      # it an HTTPS record would be a lie the controller told about itself.
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: h3-discovery-controller
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/name: h3-discovery-controller
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: h3-discovery-controller

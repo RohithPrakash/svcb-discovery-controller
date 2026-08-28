@@ -1,0 +1,42 @@
+# Least-privilege access: list/watch on exactly the two resources the
+# reconciler reads, and nothing else. No `get`, because the controller only ever
+# reads through its reflector caches; no write verbs at all, because it never
+# mutates cluster state.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: h3-discovery-controller
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/name: h3-discovery-controller
+    app.kubernetes.io/component: controller
+automountServiceAccountToken: true
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: h3-discovery-controller
+  labels:
+    app.kubernetes.io/name: h3-discovery-controller
+rules:
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["list", "watch"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: h3-discovery-controller
+  labels:
+    app.kubernetes.io/name: h3-discovery-controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: h3-discovery-controller
+subjects:
+  - kind: ServiceAccount
+    name: h3-discovery-controller
+    namespace: kube-system
