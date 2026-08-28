@@ -97,7 +97,7 @@ The shipped fix uses the `view` plugin to route on query type, *before* the
 ```corefile
 .:53 {
     view h3 {
-        expr type() == 'HTTPS' && name() matches '\.svc\.cluster\.local\.$'
+        expr type() == 'HTTPS' && name() matches '\\.svc\\.cluster\\.local\\.$'
     }
     grpc . h3-discovery-controller.kube-system.svc.cluster.local:8053
     cache 30
@@ -109,6 +109,18 @@ The shipped fix uses the `view` plugin to route on query type, *before* the
 ```
 
 Apply with [`deploy/coredns/corefile-view.yaml`](deploy/coredns/corefile-view.yaml).
+
+Two details are easy to get wrong, and both fail loudly:
+
+- **The `grpc` upstream must be an IP, not a name.** CoreDNS parses it with
+  `parse.HostPortOrFile`, which requires `net.ParseIP` to succeed. Naming the
+  Service instead is rejected at config-parse time with *"not an IP
+  address or file"* and CoreDNS crash-loops. The controller Service therefore
+  has a pinned `clusterIP`, and `scripts/kind-up.sh` substitutes the address the
+  cluster actually allocated.
+- **Backslashes in the regex are doubled.** The Caddyfile lexer consumes one
+  level of escaping before expr-lang sees the pattern, so a single `\.` would
+  arrive as a bare `.` and match any character.
 
 External names are unaffected: the view expression is scoped to
 `svc.cluster.local`, so an `HTTPS` query for `api.example.com` never enters the

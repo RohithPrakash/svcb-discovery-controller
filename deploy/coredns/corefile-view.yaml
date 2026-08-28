@@ -38,12 +38,23 @@ data:
     # The expression is scoped to `svc.cluster.local` as well as to the type, so
     # that HTTPS queries for external names never enter this block
     # and fall through to `forward` in BLOCK 2 as they should.
+    #
+    # Backslashes in the regex are doubled. The Caddyfile lexer consumes one
+    # level of escaping inside a quoted token before the expression parser ever
+    # sees it, so a single `\.` would reach expr-lang as a bare `.` — which
+    # matches any character and would silently widen the match.
     .:53 {
         errors
         view h3 {
-            expr type() == 'HTTPS' && name() matches '\.svc\.cluster\.local\.$'
+            expr type() == 'HTTPS' && name() matches '\\.svc\\.cluster\\.local\\.$'
         }
-        grpc . h3-discovery-controller.kube-system.svc.cluster.local:8053
+    # The upstream is an IP, not a name. CoreDNS's `grpc` plugin parses this
+    # with `parse.HostPortOrFile`, which accepts an IP address, a `unix://`
+    # socket or a resolv.conf-style file — never a DNS name. Naming the
+    # Service here fails at config-parse time with "not an
+    # IP address or file" and CoreDNS crash-loops. The address is the pinned
+    # `clusterIP` from deploy/base/service.yaml.
+        grpc . 10.96.0.53:8053
         cache 30
     }
 

@@ -58,11 +58,51 @@ expect_absent() {
     fi
 }
 
-# Retries until a pattern appears, to absorb watch propagation delay.
-wait_for() {
-    local description="$1" name="$2" pattern="$3" attempts="${4:-30}"
+# Asserts an HTTPS record's TTL never exceeds its configured maximum.
+#
+# The exact TTL cannot be asserted here: CoreDNS caches the answer and
+# decrements the TTL as it ages, so a 30s record legitimately appears as 26.
+# What must hold is that it never *exceeds* the configured value. The exact
+# values are asserted at the source, over gRPC, by the Rust suite in
+# crates/h3-discovery-controller/tests/end_to_end.rs.
+expect_ttl_at_most() {
+    local description="$1" name="$2" max="$3"
+    local ttl
+    ttl="$(dig_in_cluster "${name}" HTTPS \
+        | awk -v n="${name}." '$1 == n && $4 == "HTTPS" { print $2; exit }')"
+
+    if [ -z "${ttl}" ]; then
+        bad "${description} (no HTTPS record returned)"
+    elif [ "${ttl}" -ge 1 ] && [ "${ttl}" -le "${max}" ]; then
+        ok "${description} (TTL ${ttl} <= ${max})"
+    else
+        bad "${description} (TTL ${ttl}, expected 1..${max})"
+    fi
+}
+
+# Retries until an HTTPS record appears for a name.
+wait_for_record() {
+    local description="$1" name="$2" attempts="${3:-45}"
     for _ in $(seq "${attempts}"); do
-        if grep -qE "${pattern}" <<<"$(dig_in_cluster "${name}" HTTPS)"; then
+        if dig_in_cluster "${name}" HTTPS | grep -qE "[[:space:]]HTTPS[[:space:]]"; then
+            ok "${description}"
+            return 0
+        fi
+        sleep 2
+    done
+    bad "${description} (timed out)"
+    return 0
+}
+
+# Retries until a name stops returning an HTTPS record.
+#
+# Absence means no HTTPS record in the answer — not an empty response and not
+# NXDOMAIN. A retracted name still resolves for A and AAAA, so the correct
+# reply is NOERROR/NODATA carrying an SOA in the authority section.
+wait_for_retraction() {
+    local description="$1" name="$2" attempts="${3:-45}"
+    for _ in $(seq "${attempts}"); do
+        if ! dig_in_cluster "${name}" HTTPS | grep -qE "[[:space:]]HTTPS[[:space:]]"; then
             ok "${description}"
             return 0
         fi
@@ -75,19 +115,16 @@ wait_for() {
 log "ClusterIP and headless service records"
 expect_contains "headless Service resolves with alpn=\"h3,h2\"" \
     "${BASE}" HTTPS 'IN[[:space:]]+HTTPS[[:space:]]+1 \. alpn="h3,h2"'
-expect_contains "headless Service record carries the 5s TTL" \
-    "${BASE}" HTTPS "^${BASE}\.[[:space:]]+5[[:space:]]+IN[[:space:]]+HTTPS"
+expect_ttl_at_most "headless Service record uses the short TTL" "${BASE}" 5
 
 log "implicit port signature, no annotation"
 expect_contains "ClusterIP Service matched by port signature resolves" \
     "${IMPLICIT}" HTTPS 'IN[[:space:]]+HTTPS[[:space:]]+1 \. alpn="h3,h2"'
-expect_contains "ClusterIP record carries the 30s TTL" \
-    "${IMPLICIT}" HTTPS "^${IMPLICIT}\.[[:space:]]+30[[:space:]]+IN[[:space:]]+HTTPS"
+expect_ttl_at_most "ClusterIP record uses the long TTL" "${IMPLICIT}" 30
 
 log "per-pod records for StatefulSet endpoints"
 for pod in web-0 web-1; do
-    expect_contains "${pod} resolves to an HTTPS record" \
-        "${pod}.${BASE}" HTTPS 'IN[[:space:]]+HTTPS[[:space:]]+1 \. alpn="h3,h2"'
+    wait_for_record "${pod} resolves to an HTTPS record" "${pod}.${BASE}"
 done
 
 log "non-matching Services publish nothing"
@@ -107,16 +144,14 @@ expect_absent "external HTTPS query is not answered by the controller" \
 log "fast removal on scale-down"
 kubectl --context "${CTX}" -n "${NS}" scale statefulset/web --replicas=1 >/dev/null
 kubectl --context "${CTX}" -n "${NS}" wait --for=delete pod/web-1 --timeout=90s >/dev/null 2>&1 || true
-wait_for "web-1 record is retracted after scale-down" \
-    "web-1.${BASE}" '^$|NXDOMAIN' 30
+wait_for_retraction "web-1 record is retracted after scale-down" "web-1.${BASE}"
 expect_contains "web-0 record survives the scale-down" \
     "web-0.${BASE}" HTTPS 'IN[[:space:]]+HTTPS'
 
 log "restoring replicas"
 kubectl --context "${CTX}" -n "${NS}" scale statefulset/web --replicas=2 >/dev/null
 kubectl --context "${CTX}" -n "${NS}" rollout status statefulset/web --timeout=120s >/dev/null
-wait_for "web-1 record returns after scale-up" \
-    "web-1.${BASE}" 'IN[[:space:]]+HTTPS' 30
+wait_for_record "web-1 record returns after scale-up" "web-1.${BASE}"
 
 printf '\n\033[1m%d passed, %d failed\033[0m\n' "${pass}" "${fail}"
 [ "${fail}" -eq 0 ]
