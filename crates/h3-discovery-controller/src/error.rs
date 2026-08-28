@@ -107,6 +107,10 @@ pub enum Error {
         source: std::io::Error,
     },
 
+    /// The DNS responder could not be built, or failed to encode a response.
+    #[error("DNS codec error")]
+    Dns(#[from] crate::dns::DnsError),
+
     /// The gRPC server terminated unexpectedly.
     #[error("gRPC server error")]
     Grpc(#[from] tonic::transport::Error),
@@ -223,6 +227,18 @@ mod tests {
             "failed to install tracing subscriber: bad filter"
         );
         assert!(std::error::Error::source(&error).is_none());
+    }
+
+    #[test]
+    fn dns_errors_convert_into_fatal_errors() {
+        let zone = crate::dns::DnsError::Zone {
+            zone: "bad".into(),
+            source: hickory_proto::ProtoError::from("nope"),
+        };
+        let error = Error::from(zone);
+
+        assert_eq!(error.to_string(), "DNS codec error");
+        assert!(std::error::Error::source(&error).is_some());
     }
 
     #[test]

@@ -16,7 +16,9 @@
 
 pub mod alpn;
 pub mod derive;
+pub mod dns;
 pub mod error;
 pub mod fqdn;
+pub mod metrics;
 pub mod model;
 pub mod state;
