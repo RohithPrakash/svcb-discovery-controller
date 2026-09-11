@@ -12,6 +12,7 @@
 //! |---|---|
 //! | [`mod@derive`] | Pure: Kubernetes objects → records. All the trigger and ALPN logic. |
 //! | [`state`] | The concurrent record store the two planes share. |
+//! | [`index`] | Service-name index over the `EndpointSlice` caches. |
 //! | [`watch`] | Control plane: watch streams → [`state`]. |
 //! | [`dns`] | Data plane: [`state`] → DNS wire responses over gRPC. |
 //!
@@ -38,6 +39,7 @@ pub mod dns;
 pub mod error;
 pub mod fqdn;
 pub mod health;
+pub mod index;
 pub mod metrics;
 pub mod model;
 pub mod state;
@@ -95,7 +97,7 @@ pub async fn run_with_client(config: Config, client: Client) -> Result<()> {
     tracing::info!(
         cluster_domain = %config.cluster_domain,
         annotation = %config.alpn_annotation,
-        namespace = config.namespace.as_deref().unwrap_or("<all>"),
+        namespaces = config.namespaces.len(),
         grpc = %config.grpc_addr,
         http = %config.http_addr,
         "starting h3-discovery-controller"

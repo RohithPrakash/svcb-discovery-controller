@@ -68,7 +68,7 @@ impl Fixture {
         })
         .await;
 
-        api.await_watchers().await;
+        api.await_watchers(1).await;
 
         let dns = DnsServiceClient::connect(format!("http://127.0.0.1:{grpc_port}"))
             .await
@@ -201,6 +201,27 @@ fn example_service() -> Service {
         spec: Some(ServiceSpec {
             cluster_ip: Some("None".to_owned()),
             ports: Some(vec![port(443, "TCP", "h2"), port(443, "UDP", "h3")]),
+            ..ServiceSpec::default()
+        }),
+        ..Service::default()
+    }
+}
+
+/// Builds an annotated `ClusterIP` Service in `namespace`.
+fn annotated_service(namespace: &str, name: &str) -> Service {
+    Service {
+        metadata: ObjectMeta {
+            name: Some(name.to_owned()),
+            namespace: Some(namespace.to_owned()),
+            annotations: Some(BTreeMap::from([(
+                "dns.k8s.io/alpn".to_owned(),
+                "h3,h2".to_owned(),
+            )])),
+            resource_version: Some("7".to_owned()),
+            ..ObjectMeta::default()
+        },
+        spec: Some(ServiceSpec {
+            cluster_ip: Some("10.96.0.20".to_owned()),
             ..ServiceSpec::default()
         }),
         ..Service::default()
@@ -630,7 +651,7 @@ async fn a_namespace_scoped_watch_serves_only_that_namespace() {
         async move { get_status(&url).await == Some(200) }
     })
     .await;
-    api.await_watchers().await;
+    api.await_watchers(1).await;
 
     let mut fixture = Fixture {
         api: std::sync::Arc::clone(&api),
@@ -714,6 +735,75 @@ async fn the_shipped_binary_starts_from_a_kubeconfig_and_serves_probes() {
     );
 
     let _ = std::fs::remove_file(&kubeconfig);
+}
+
+#[tokio::test]
+async fn two_namespaces_are_watched_and_a_third_is_not() {
+    let api = FakeApiServer::start().await;
+    let grpc_port = free_port().await;
+    let http_port = free_port().await;
+
+    let config = Config::try_parse_for_test(&[
+        "--namespace",
+        "prod,staging",
+        "--grpc-addr",
+        &format!("127.0.0.1:{grpc_port}"),
+        "--http-addr",
+        &format!("127.0.0.1:{http_port}"),
+    ]);
+
+    let client = api.client();
+    tokio::spawn(async move {
+        let _ = h3_discovery_controller::run_with_client(config, client).await;
+    });
+
+    let http = format!("http://127.0.0.1:{http_port}");
+    await_until_async("the multi-namespace controller to report ready", || {
+        let url = format!("{http}/readyz");
+        async move { get_status(&url).await == Some(200) }
+    })
+    .await;
+
+    // Two scopes means two watch streams per resource, and readiness waits for
+    // every one of them.
+    api.await_watchers(2).await;
+
+    let mut fixture = Fixture {
+        api: std::sync::Arc::clone(&api),
+        dns: DnsServiceClient::connect(format!("http://127.0.0.1:{grpc_port}"))
+            .await
+            .expect("connect"),
+        http,
+    };
+
+    for namespace in ["prod", "staging"] {
+        fixture
+            .api
+            .push_service(WatchEvent::service_added(&annotated_service(
+                namespace, "api",
+            )));
+    }
+    fixture
+        .api
+        .push_service(WatchEvent::service_added(&annotated_service("dev", "api")));
+
+    for namespace in ["prod", "staging"] {
+        assert_eq!(
+            fixture
+                .await_alpn(&format!("api.{namespace}.svc.cluster.local."))
+                .await,
+            vec!["h3", "h2"],
+            "{namespace} is watched and must resolve"
+        );
+    }
+
+    let unwatched = fixture
+        .ask("api.dev.svc.cluster.local.", RecordType::HTTPS)
+        .await;
+    assert!(
+        alpn_of(&unwatched).is_none(),
+        "an unwatched namespace must publish nothing: {unwatched:?}"
+    );
 }
 
 /// Test-only `Config` construction, so each test does not repeat the argv shim.

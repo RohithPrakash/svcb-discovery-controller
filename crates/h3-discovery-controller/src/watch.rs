@@ -21,27 +21,97 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use futures::TryStreamExt as _;
+use futures::{Stream, TryStreamExt as _};
 use k8s_openapi::api::core::v1::Service;
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::runtime::reflector::{ObjectRef, Store};
 use kube::runtime::{WatchStreamExt as _, reflector, watcher};
-use kube::{Api, Client, ResourceExt as _};
+use kube::{Api, Client, Resource};
 
 use crate::config::Config;
-use crate::derive::{DeriveContext, SERVICE_NAME_LABEL, derive_records, owner_key};
+use crate::derive::{DeriveContext, derive_records, owner_key};
 use crate::error::Result;
+use crate::index::SliceIndex;
 use crate::metrics::SharedMetrics;
 use crate::model::OwnerKey;
 use crate::state::RecordStore;
 
+/// The reflector caches for one resource kind.
+///
+/// Cluster scope is a single cache. Namespace scope is one cache per watched
+/// namespace, because a reflector `Writer` is consumed by the stream it feeds
+/// and cannot be shared between them.
+///
+/// Lookups probe each cache in turn. That is a hash miss per non-matching
+/// namespace, and the list is the operator's own `--namespace` argument, so it
+/// is short by construction.
+#[derive(Clone)]
+pub struct Caches<K: 'static + Resource + Clone>
+where
+    K::DynamicType: std::hash::Hash + Eq + Clone + Default,
+{
+    /// One cache per watched scope.
+    stores: Vec<Store<K>>,
+}
+
+impl<K: 'static + Resource + Clone> std::fmt::Debug for Caches<K>
+where
+    K::DynamicType: std::hash::Hash + Eq + Clone + Default,
+{
+    /// Reports only the number of caches: `Store` has no `Debug` bound we can
+    /// satisfy generically, and the contents would be unreadable anyway.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Caches")
+            .field("scopes", &self.stores.len())
+            .finish()
+    }
+}
+
+impl<K: 'static + Resource + Clone> Caches<K>
+where
+    K::DynamicType: std::hash::Hash + Eq + Clone + Default,
+{
+    /// Bundles the per-scope caches.
+    #[must_use]
+    pub fn new(stores: Vec<Store<K>>) -> Self {
+        Self { stores }
+    }
+
+    /// Returns the object `reference` names, from whichever cache holds it.
+    #[must_use]
+    pub fn get(&self, reference: &ObjectRef<K>) -> Option<Arc<K>> {
+        self.stores.iter().find_map(|store| store.get(reference))
+    }
+
+    /// Returns every cached object across all scopes.
+    #[must_use]
+    pub fn state(&self) -> Vec<Arc<K>> {
+        self.stores.iter().flat_map(Store::state).collect()
+    }
+
+    /// Resolves once every cache has completed its initial list.
+    ///
+    /// Returns `false` if any writer was dropped before listing finished, which
+    /// means that watch is gone and readiness must not be announced.
+    pub async fn wait_until_ready(&self) -> bool {
+        for store in &self.stores {
+            if store.wait_until_ready().await.is_err() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// Recomputes and publishes records from the reflector caches.
 #[derive(Debug, Clone)]
 pub struct Reconciler {
-    /// Cache of watched Services.
-    services: Store<Service>,
-    /// Cache of watched `EndpointSlice`s.
-    endpoint_slices: Store<EndpointSlice>,
+    /// Caches of watched Services, one per scope.
+    services: Caches<Service>,
+    /// Caches of watched `EndpointSlice`s, one per scope.
+    endpoint_slices: Caches<EndpointSlice>,
+    /// Service-name index over those caches.
+    slice_index: Arc<SliceIndex>,
     /// The published records.
     records: Arc<RecordStore>,
     /// Counters.
@@ -54,8 +124,9 @@ impl Reconciler {
     /// Builds a reconciler over two reflector caches.
     #[must_use]
     pub fn new(
-        services: Store<Service>,
-        endpoint_slices: Store<EndpointSlice>,
+        services: Caches<Service>,
+        endpoint_slices: Caches<EndpointSlice>,
+        slice_index: Arc<SliceIndex>,
         records: Arc<RecordStore>,
         metrics: SharedMetrics,
         context: DeriveContext,
@@ -63,6 +134,7 @@ impl Reconciler {
         Self {
             services,
             endpoint_slices,
+            slice_index,
             records,
             metrics,
             context,
@@ -87,16 +159,21 @@ impl Reconciler {
             return;
         };
 
-        // Linear in the number of watched EndpointSlices. Acceptable because
-        // the comparison is two string equalities and the watch can be scoped
-        // to a namespace; if a cluster ever makes this hot, the fix is a
-        // service-name index beside the reflector, not a change here.
-        let slices: Vec<EndpointSlice> = self
-            .endpoint_slices
-            .state()
-            .into_iter()
-            .filter(|slice| slice_owner(slice).as_ref() == Some(owner))
-            .map(|slice| (*slice).clone())
+        // One hash lookup for the names, then one cache lookup each — linear in
+        // this Service's own slices rather than in every slice in the cluster.
+        // The `Arc`s go to `derive_records` as-is; nothing is deep-copied.
+        //
+        // A name the index knows but the cache has already dropped is skipped
+        // rather than treated as an error: the two are updated from the same
+        // event stream, so any skew is momentary and self-correcting.
+        let slices: Vec<Arc<EndpointSlice>> = self
+            .slice_index
+            .slice_names(owner)
+            .iter()
+            .filter_map(|name| {
+                self.endpoint_slices
+                    .get(&ObjectRef::<EndpointSlice>::new(name).within(&owner.namespace))
+            })
             .collect();
 
         match derive_records(&service, &slices, &self.context) {
@@ -133,6 +210,12 @@ impl Reconciler {
     /// disconnected produces no `Delete` event, so its records would otherwise
     /// be served indefinitely.
     pub fn resync(&self) {
+        // Rebuild the index first: incremental maintenance cannot survive a
+        // relist, because a slice deleted while the watch was disconnected
+        // produces no `Delete` event to remove it.
+        let cached = self.endpoint_slices.state();
+        self.slice_index.rebuild(cached.iter().map(AsRef::as_ref));
+
         let live: BTreeSet<OwnerKey> = self
             .services
             .state()
@@ -149,6 +232,7 @@ impl Reconciler {
             services = live.len(),
             retracted,
             records = self.records.len(),
+            indexed_slices = self.slice_index.len(),
             "resynchronised after a watch relist"
         );
     }
@@ -177,32 +261,31 @@ impl Reconciler {
     fn on_endpoint_slice_event(&self, event: &watcher::Event<EndpointSlice>) {
         self.metrics.observe_endpoint_slice_event();
 
-        match event {
-            watcher::Event::Apply(slice)
-            | watcher::Event::Delete(slice)
-            | watcher::Event::InitApply(slice) => {
-                if let Some(owner) = slice_owner(slice) {
-                    self.reconcile(&owner);
-                }
+        // The index is updated before reconciling, and it — not the object's
+        // label — decides which owners are affected. That is what makes a
+        // relabelled slice correct: `apply` returns both the new owner and the
+        // one it was taken from, so the old Service stops publishing a pod
+        // record it no longer backs.
+        let affected = match event {
+            watcher::Event::Apply(slice) | watcher::Event::InitApply(slice) => {
+                self.slice_index.apply(slice)
             }
+            watcher::Event::Delete(slice) => self.slice_index.remove(slice),
             watcher::Event::Init => {
                 self.metrics.observe_watch_restart();
                 tracing::info!("EndpointSlice watch (re)started");
+                Vec::new()
             }
-            watcher::Event::InitDone => self.resync(),
+            watcher::Event::InitDone => {
+                self.resync();
+                Vec::new()
+            }
+        };
+
+        for owner in &affected {
+            self.reconcile(owner);
         }
     }
-}
-
-/// Returns the Service an `EndpointSlice` belongs to.
-///
-/// Reads the `kubernetes.io/service-name` label that the EndpointSlice
-/// controller stamps on every slice it manages. Slices without it are not
-/// managed by Kubernetes and own no records.
-fn slice_owner(slice: &EndpointSlice) -> Option<OwnerKey> {
-    let namespace = slice.namespace()?;
-    let service = slice.labels().get(SERVICE_NAME_LABEL)?;
-    Some(OwnerKey::new(namespace, service.clone()))
 }
 
 /// An event from either watch stream.
@@ -230,50 +313,71 @@ pub async fn run(
     records: Arc<RecordStore>,
     metrics: SharedMetrics,
 ) -> Result<()> {
-    let (services, service_writer) = reflector::store::<Service>();
-    let (endpoint_slices, slice_writer) = reflector::store::<EndpointSlice>();
+    let scopes = config.watch_scopes();
 
-    let service_api: Api<Service> = scoped(&client, config.namespace.as_deref());
-    let slice_api: Api<EndpointSlice> = scoped(&client, config.namespace.as_deref());
+    let mut service_stores = Vec::with_capacity(scopes.len());
+    let mut slice_stores = Vec::with_capacity(scopes.len());
+    let mut streams: Vec<TriggerStream> = Vec::with_capacity(scopes.len() * 2);
+
+    // One watch stream, and one reflector cache, per scope and resource. The
+    // cluster-wide case is simply the single scope `None`.
+    for scope in &scopes {
+        let (services, service_writer) = reflector::store::<Service>();
+        let (slices, slice_writer) = reflector::store::<EndpointSlice>();
+
+        let service_api: Api<Service> = scoped(&client, scope.as_deref());
+        let slice_api: Api<EndpointSlice> = scoped(&client, scope.as_deref());
+
+        // Boxed because the watch streams are `!Unpin` and have distinct
+        // concrete types; `select_all` needs one uniform, `Unpin` type.
+        streams.push(Box::pin(
+            watcher(service_api, watcher::Config::default())
+                .reflect(service_writer)
+                .map_ok(|event| Trigger::Service(Box::new(event))),
+        ));
+        streams.push(Box::pin(
+            watcher(slice_api, watcher::Config::default())
+                .reflect(slice_writer)
+                .map_ok(|event| Trigger::EndpointSlice(Box::new(event))),
+        ));
+
+        service_stores.push(services);
+        slice_stores.push(slices);
+    }
+
+    let services = Caches::new(service_stores);
+    let endpoint_slices = Caches::new(slice_stores);
 
     let reconciler = Reconciler::new(
         services.clone(),
         endpoint_slices.clone(),
+        Arc::new(SliceIndex::new()),
         records,
         Arc::clone(&metrics),
         config.derive_context(),
     );
 
-    // Readiness is gated on both caches completing their initial list, so that
+    tracing::info!(
+        scopes = scopes.len(),
+        namespaces = %describe(&scopes),
+        "watching Services and EndpointSlices"
+    );
+
+    // Readiness is gated on every cache completing its initial list, so that
     // CoreDNS is never routed to a pod that would answer NODATA for records it
-    // simply has not learned yet.
+    // simply has not learned yet. With several namespaces that means all of
+    // them: a replica that has listed two of three would serve a partial view.
     tokio::spawn({
         let metrics = Arc::clone(&metrics);
         async move {
-            if services.wait_until_ready().await.is_ok()
-                && endpoint_slices.wait_until_ready().await.is_ok()
-            {
+            if services.wait_until_ready().await && endpoint_slices.wait_until_ready().await {
                 metrics.set_ready(true);
                 tracing::info!("reflector caches synced; ready to serve");
             }
         }
     });
 
-    // Both watch streams are `!Unpin`, so they are boxed before being merged;
-    // `select` requires `Unpin` on each side.
-    let service_events = Box::pin(
-        watcher(service_api, watcher::Config::default())
-            .reflect(service_writer)
-            .map_ok(|event| Trigger::Service(Box::new(event))),
-    );
-
-    let slice_events = Box::pin(
-        watcher(slice_api, watcher::Config::default())
-            .reflect(slice_writer)
-            .map_ok(|event| Trigger::EndpointSlice(Box::new(event))),
-    );
-
-    let mut stream = futures::stream::select(service_events, slice_events);
+    let mut stream = futures::stream::select_all(streams);
 
     while let Some(trigger) = stream.try_next().await? {
         match trigger {
@@ -283,6 +387,21 @@ pub async fn run(
     }
 
     Ok(())
+}
+
+/// A boxed watch stream, uniform across resources and scopes.
+type TriggerStream =
+    std::pin::Pin<Box<dyn Stream<Item = std::result::Result<Trigger, watcher::Error>> + Send>>;
+
+/// Renders the watched scopes for a log line.
+fn describe(scopes: &[Option<String>]) -> String {
+    let named: Vec<&str> = scopes.iter().filter_map(Option::as_deref).collect();
+
+    if named.is_empty() {
+        "<all>".to_owned()
+    } else {
+        named.join(",")
+    }
 }
 
 /// Builds an `Api` scoped to one namespace, or to the whole cluster.
@@ -304,6 +423,7 @@ mod tests {
     use super::*;
     use crate::derive::DEFAULT_ALPN_ANNOTATION;
     use crate::derive::fixtures::{annotated, example_service, headless, port, service, slice};
+    use crate::derive::slice_owner;
     use crate::fqdn::Fqdn;
     use crate::metrics::Metrics;
     use crate::model::TtlPolicy;
@@ -313,6 +433,7 @@ mod tests {
         reconciler: Reconciler,
         services: Writer<Service>,
         slices: Writer<EndpointSlice>,
+        index: Arc<SliceIndex>,
         records: Arc<RecordStore>,
         metrics: SharedMetrics,
     }
@@ -321,12 +442,14 @@ mod tests {
         fn new() -> Self {
             let services = Writer::<Service>::default();
             let slices = Writer::<EndpointSlice>::default();
+            let index = Arc::new(SliceIndex::new());
             let records = Arc::new(RecordStore::new());
             let metrics: SharedMetrics = Arc::new(Metrics::new());
 
             let reconciler = Reconciler::new(
-                services.as_reader(),
-                slices.as_reader(),
+                Caches::new(vec![services.as_reader()]),
+                Caches::new(vec![slices.as_reader()]),
+                Arc::clone(&index),
                 Arc::clone(&records),
                 Arc::clone(&metrics),
                 DeriveContext {
@@ -340,6 +463,7 @@ mod tests {
                 reconciler,
                 services,
                 slices,
+                index,
                 records,
                 metrics,
             }
@@ -708,6 +832,166 @@ mod tests {
             harness
                 .metric("h3_watch_events_total{resource=\"endpointslice\"}")
                 .ends_with(" 2")
+        );
+    }
+
+    #[test]
+    fn the_index_tracks_slices_as_events_arrive() {
+        let mut harness = Harness::new();
+        harness.apply_service(example_service());
+        assert_eq!(harness.index.len(), 0);
+
+        let subject = slice("prod", "http3-backend", &[(Some("web-0"), Some(true))]);
+        harness.apply_slice(subject.clone());
+        assert_eq!(harness.index.len(), 1);
+        assert_eq!(harness.index.owner_count(), 1);
+
+        harness.delete_slice(subject);
+        assert_eq!(harness.index.len(), 0);
+        assert_eq!(
+            harness.index.owner_count(),
+            0,
+            "the owner entry is dropped once its last slice goes"
+        );
+    }
+
+    #[test]
+    fn relabelling_a_slice_retracts_the_old_services_pod_record() {
+        let mut harness = Harness::new();
+
+        // Two headless Services, and one slice that moves from the first to
+        // the second. Without the index's reverse map the old Service would
+        // keep publishing `web-0`, because no event ever names it again.
+        let mut donor = example_service();
+        donor.metadata.name = Some("donor".to_owned());
+        harness.apply_service(donor);
+        harness.apply_service(example_service());
+
+        let mut moving = slice("prod", "donor", &[(Some("web-0"), Some(true))]);
+        harness.apply_slice(moving.clone());
+        assert!(
+            harness
+                .names()
+                .contains(&"web-0.donor.prod.svc.cluster.local.".to_owned())
+        );
+
+        if let Some(labels) = moving.metadata.labels.as_mut() {
+            labels.insert(
+                crate::derive::SERVICE_NAME_LABEL.to_owned(),
+                "http3-backend".to_owned(),
+            );
+        }
+        harness.apply_slice(moving);
+
+        let names = harness.names();
+        assert!(
+            !names.contains(&"web-0.donor.prod.svc.cluster.local.".to_owned()),
+            "the donor must stop publishing the pod record: {names:?}"
+        );
+        assert!(
+            names.contains(&"web-0.http3-backend.prod.svc.cluster.local.".to_owned()),
+            "the new owner must pick it up: {names:?}"
+        );
+    }
+
+    #[test]
+    fn a_relist_rebuilds_the_index_from_the_cache() {
+        let mut harness = Harness::new();
+        harness.apply_service(example_service());
+        harness.apply_slice(slice(
+            "prod",
+            "http3-backend",
+            &[(Some("web-0"), Some(true))],
+        ));
+        assert_eq!(harness.index.len(), 1);
+
+        // `Init` resets the reflector cache; the index still holds the stale
+        // entry until `InitDone` rebuilds it from what the cache now contains.
+        for event in [
+            watcher::Event::<EndpointSlice>::Init,
+            watcher::Event::InitDone,
+        ] {
+            harness.slices.apply_watcher_event(&event);
+            harness.reconciler.on_endpoint_slice_event(&event);
+        }
+
+        assert_eq!(
+            harness.index.len(),
+            0,
+            "a slice that vanished during the relist produces no Delete event, \
+             so only the rebuild can drop it"
+        );
+        assert_eq!(
+            harness.names(),
+            vec!["http3-backend.prod.svc.cluster.local."],
+            "the base record survives; the orphaned pod record does not"
+        );
+    }
+
+    #[test]
+    fn an_index_entry_whose_slice_left_the_cache_is_skipped() {
+        let mut harness = Harness::new();
+        harness.apply_service(example_service());
+
+        // File a slice in the index without ever putting it in the cache, the
+        // skew a delete-then-reconcile race would produce.
+        harness.index.apply(&slice(
+            "prod",
+            "http3-backend",
+            &[(Some("web-0"), Some(true))],
+        ));
+
+        harness
+            .reconciler
+            .reconcile(&OwnerKey::new("prod", "http3-backend"));
+
+        assert_eq!(
+            harness.names(),
+            vec!["http3-backend.prod.svc.cluster.local."],
+            "a name the cache no longer has must be skipped, not error"
+        );
+    }
+
+    #[test]
+    fn caches_span_every_scope() {
+        // Two writers standing in for two namespace-scoped watches.
+        let prod = Writer::<Service>::default();
+        let staging = Writer::<Service>::default();
+        let caches = Caches::new(vec![prod.as_reader(), staging.as_reader()]);
+
+        let mut prod = prod;
+        let mut staging = staging;
+        prod.apply_watcher_event(&watcher::Event::Apply(annotated(
+            service("prod", "api", vec![]),
+            "h3",
+        )));
+        staging.apply_watcher_event(&watcher::Event::Apply(annotated(
+            service("staging", "api", vec![]),
+            "h3",
+        )));
+
+        assert_eq!(caches.state().len(), 2, "state spans both scopes");
+        assert!(
+            caches
+                .get(&ObjectRef::<Service>::new("api").within("staging"))
+                .is_some(),
+            "a lookup must probe every cache, not just the first"
+        );
+        assert!(
+            caches
+                .get(&ObjectRef::<Service>::new("api").within("other"))
+                .is_none()
+        );
+        assert!(format!("{caches:?}").contains("scopes: 2"));
+    }
+
+    #[test]
+    fn scopes_are_described_for_the_startup_log() {
+        assert_eq!(describe(&[None]), "<all>");
+        assert_eq!(describe(&[Some("prod".to_owned())]), "prod");
+        assert_eq!(
+            describe(&[Some("prod".to_owned()), Some("staging".to_owned())]),
+            "prod,staging"
         );
     }
 

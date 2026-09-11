@@ -9,6 +9,35 @@ a breaking change for an operator.
 
 ## [Unreleased]
 
+### Added
+
+- **`--namespace` accepts a list.** Repeatable or comma-separated
+  (`--namespace prod,staging`, `H3_NAMESPACE=prod,staging`). Each namespace gets
+  its own watch stream and reflector cache, since a reflector `Writer` cannot be
+  shared between streams, and readiness waits for all of them so a replica never
+  serves a partial view.
+- **`deploy/overlays/namespaced`** — a namespace-scoped install. `--namespace`
+  alone narrows what the controller *watches*, not what it is *permitted* to
+  read; the base `ClusterRole` still covers every namespace. The overlay deletes
+  the cluster-wide RBAC and installs a `Role`/`RoleBinding` per watched
+  namespace instead.
+- **A Service-name index over the `EndpointSlice` caches** (`index.rs`).
+  Reconciling a Service used to scan every cached slice, on every event for
+  either resource — a linear pass exactly when events arrive in bursts. It is
+  now one hash lookup plus one cache lookup per slice the Service owns. A
+  reverse map handles a slice being relabelled onto a different Service, which
+  the old scan got wrong: the previous owner is reported so it stops publishing
+  a pod record it no longer backs. The index is rebuilt on relist, for the same
+  reason the record store needs `retain_owners`.
+
+### Changed
+
+- `derive_records` is generic over `Borrow<EndpointSlice>`, so the watch loop
+  hands over the `Arc`s the reflector already holds instead of deep-copying
+  every endpoint address on each reconcile. Existing callers are unaffected.
+- The test API server now filters namespaced watch endpoints by namespace, so a
+  multi-namespace test can tell scoping from its absence.
+
 ### Fixed
 
 - The end-to-end tests were intermittently flaky — roughly one run in four, in a

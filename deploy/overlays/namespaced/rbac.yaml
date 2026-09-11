@@ -1,0 +1,61 @@
+# Namespaced permissions, one pair per watched namespace.
+#
+# The controller's ServiceAccount still lives in kube-system — that is where the
+# Deployment runs — but each RoleBinding grants it read access inside one
+# workload namespace only. Adding a namespace means adding a Role/RoleBinding
+# pair here *and* adding it to the `--namespace` argument in kustomization.yaml;
+# the two have to agree, or the controller will watch a namespace it cannot read
+# and the watch will fail with a 403.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: h3-discovery-controller
+  namespace: prod
+rules:
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["list", "watch"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: h3-discovery-controller
+  namespace: prod
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: h3-discovery-controller
+subjects:
+  - kind: ServiceAccount
+    name: h3-discovery-controller
+    namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: h3-discovery-controller
+  namespace: staging
+rules:
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["list", "watch"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: h3-discovery-controller
+  namespace: staging
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: h3-discovery-controller
+subjects:
+  - kind: ServiceAccount
+    name: h3-discovery-controller
+    namespace: kube-system

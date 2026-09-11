@@ -160,7 +160,7 @@ configuration the way Kubernetes tooling expects.
 |---|---|---|
 | `--cluster-domain` | `H3_CLUSTER_DOMAIN` | `cluster.local` |
 | `--alpn-annotation` | `H3_ALPN_ANNOTATION` | `dns.k8s.io/alpn` |
-| `--namespace` | `H3_NAMESPACE` | all namespaces |
+| `--namespace` | `H3_NAMESPACE` | all namespaces (repeatable, comma-separated) |
 | `--ttl-cluster-ip` | `H3_TTL_CLUSTER_IP` | `30` |
 | `--ttl-headless` | `H3_TTL_HEADLESS` | `5` |
 | `--ttl-negative` | `H3_TTL_NEGATIVE` | `5` |
@@ -169,6 +169,43 @@ configuration the way Kubernetes tooling expects.
 | `--http-addr` | `H3_HTTP_ADDR` | `0.0.0.0:8080` |
 | `--log-format` | `H3_LOG_FORMAT` | `json` |
 | `--log-filter` | `H3_LOG_FILTER` | `info` |
+
+## Scoping the watch
+
+By default the controller watches every namespace. `--namespace` narrows that,
+and is repeatable or comma-separated:
+
+```bash
+--namespace prod --namespace staging     # equivalent to
+--namespace prod,staging                 # equivalent to
+H3_NAMESPACE=prod,staging
+```
+
+Each namespace gets its own watch stream and its own reflector cache, because a
+reflector `Writer` is consumed by the stream it feeds and cannot be shared.
+Readiness waits for *every* cache, so a replica never serves a partial view.
+
+The flag narrows what the controller **watches**, not what it is **permitted**
+to read — the base install grants cluster-wide `list`/`watch`. To narrow both,
+use the overlay:
+
+```bash
+kubectl apply -k deploy/overlays/namespaced
+```
+
+It deletes the `ClusterRole`/`ClusterRoleBinding` and installs a `Role` and
+`RoleBinding` in each watched namespace instead. If you previously applied the
+base to this cluster, remove its cluster-wide RBAC afterwards — `kubectl apply`
+never deletes what it is not given, so it would survive and the controller would
+still hold cluster-wide read access while looking scoped:
+
+```bash
+kubectl delete clusterrole,clusterrolebinding h3-discovery-controller
+```
+ Edit both `rbac.yaml` and the
+`--namespace` argument in its `kustomization.yaml` to change the set — a
+namespace in the argument without a matching `Role` makes the watch fail with a
+403.
 
 ## Observability
 

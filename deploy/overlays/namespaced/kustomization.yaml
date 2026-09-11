@@ -1,0 +1,66 @@
+# Namespace-scoped install.
+#
+# The base grants cluster-wide list/watch. Passing `--namespace` to the base
+# narrows what the controller *watches*, but not what it is *permitted* to read —
+# the ClusterRole still covers every namespace. This overlay closes that gap: it
+# deletes the cluster-wide RBAC and replaces it with a Role and RoleBinding in
+# each watched namespace.
+#
+#   kubectl apply -k deploy/overlays/namespaced
+#
+# If the base was ever applied to this cluster, delete its cluster-wide RBAC
+# afterwards. `$patch: delete` removes those objects from what this overlay
+# *renders*, and `kubectl apply` never deletes what it is not given — so they
+# would survive, and the controller would still hold cluster-wide read access
+# while looking scoped:
+#
+#   kubectl delete clusterrolebinding h3-discovery-controller
+#   kubectl delete clusterrole h3-discovery-controller
+#
+# `kubectl apply -k … --prune` does it in one step, but needs a label selector
+# that matches every base object, so the explicit deletes are the safer default.
+#
+# To change the set of namespaces, edit both the `--namespace` argument below
+# and rbac.yaml. They must agree: a namespace in the argument without a matching
+# Role makes the watch fail with a 403, and a Role without a matching argument
+# is a permission granted for nothing.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../base
+  - rbac.yaml
+
+# Cluster-wide RBAC is exactly what this overlay exists to remove.
+patches:
+  - target:
+      group: rbac.authorization.k8s.io
+      kind: ClusterRole
+      name: h3-discovery-controller
+    patch: |
+      $patch: delete
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRole
+      metadata:
+        name: h3-discovery-controller
+
+  - target:
+      group: rbac.authorization.k8s.io
+      kind: ClusterRoleBinding
+      name: h3-discovery-controller
+    patch: |
+      $patch: delete
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRoleBinding
+      metadata:
+        name: h3-discovery-controller
+
+  # Restrict the watch to the namespaces rbac.yaml grants access to.
+  - target:
+      group: apps
+      kind: Deployment
+      name: h3-discovery-controller
+    patch: |
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --namespace=prod,staging
