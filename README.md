@@ -244,8 +244,15 @@ cargo llvm-cov nextest --all-features --fail-under-lines 97
 scripts/security-scan.sh
 ```
 
-179 tests, ~98.5% line coverage. See [docs/TESTING.md](docs/TESTING.md) for the
+207 tests, ~98.6% line coverage. See [docs/TESTING.md](docs/TESTING.md) for the
 strategy and what the remaining uncovered lines are.
+
+```bash
+scripts/load-test.sh     # churn load test against a live kind cluster
+```
+
+40 Services under continuous rollout sustained 22.8k qps with a 20.8µs mean
+resolution and no restarts — see [docs/LOAD-TESTING.md](docs/LOAD-TESTING.md).
 
 Contribution conventions — git flow, Conventional Commits, SemVer — are in
 [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -254,6 +261,7 @@ Contribution conventions — git flow, Conventional Commits, SemVer — are in
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — design decisions and why
 - [docs/TESTING.md](docs/TESTING.md) — test strategy and coverage
+- [docs/LOAD-TESTING.md](docs/LOAD-TESTING.md) — churn load test and results
 - [docs/CILIUM.md](docs/CILIUM.md) — running on a Cilium eBPF data plane
 - [CHANGELOG.md](CHANGELOG.md)
 

@@ -32,6 +32,11 @@ a breaking change for an operator.
 
 ### Changed
 
+- `scripts/load-test.sh` and `examples/dns_load.rs` — a churn load test that
+  rolls and rescales a fleet of HTTP/3 `StatefulSet`s while querying the records
+  they produce. Measured on a 2-node kind cluster: 40 Services under continuous
+  rollout, 3,150 reconciles, 4.1M queries at 22.8k qps, 20.8µs mean resolution,
+  nothing above 5ms, 3–4 MiB resident, no restarts. See docs/LOAD-TESTING.md.
 - `derive_records` is generic over `Borrow<EndpointSlice>`, so the watch loop
   hands over the `Arc`s the reflector already holds instead of deep-copying
   every endpoint address on each reconcile. Existing callers are unaffected.
