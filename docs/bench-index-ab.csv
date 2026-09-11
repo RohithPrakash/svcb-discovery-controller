@@ -1,0 +1,7 @@
+build,cached_slices,window_s,reconciles,reconcile_rate,cpu_milli_mean,cpu_per_100_reconciles
+preindex,200,60,400,6.7,6,90.00
+preindex,1000,60,1017,16.9,41,241.89
+preindex,3000,60,1845,30.8,127,413.01
+indexed,200,60,400,6.7,1,15.00
+indexed,1000,60,1020,17.0,4,23.53
+indexed,3000,60,1845,30.8,7,22.76

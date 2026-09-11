@@ -78,6 +78,56 @@ inside the budget and the tail stays bounded, which is what the two checks now
 say. The full distribution is printed on every run, so a regression in shape is
 visible even when both checks pass.
 
+## Does the index actually help?
+
+`scripts/index-benchmark.sh` answers this by A/B-ing the current build against
+one from the commit before the index landed.
+
+The churn load test cannot: its DNS load saturates a core, which buries the
+reconcile path entirely — the first attempt measured ~1000 millicores for
+*every* build at *every* fleet size. And a fleet backed by real pods tops out
+at a couple of hundred slices, far too few for a linear scan to look different
+from a hash lookup.
+
+So the benchmark runs no query load at all, and inflates the slice cache with
+synthetic `EndpointSlice` objects rather than pods. The controller watches API
+objects and does not care whether anything backs them, so 3000 slices with no
+pods looks exactly like 3000 slices with pods.
+
+Sustained churn for 60s at each cache size, CPU sampled across the window:
+
+| Cached slices | Reconciles | Scan | Index | |
+|---|---|---|---|---|
+| 200 | 400 / 400 | 6 mC | 1 mC | 6× |
+| 1000 | 1017 / 1020 | 41 mC | 4 mC | 10× |
+| 3000 | 1845 / 1845 | 127 mC | 7 mC | **18×** |
+
+Normalised for work done, as CPU-ms per 100 reconciles: the scan goes
+90 → 242 → 413, the index 15 → 24 → 23. One rises with cache size, the other
+does not — which is the whole claim, measured rather than asserted.
+
+Reconcile counts match almost exactly between builds at each size, so the two
+columns are doing the same work.
+
+### Two measurement bugs worth knowing about
+
+Both produced plausible-looking numbers that were wrong.
+
+**A dropped tunnel reads as zero.** The NetworkPolicy only admits
+Prometheus-labelled pods to the metrics port, so the API server's pod-proxy is
+denied and `kubectl port-forward` is the only path in. It is a long-lived
+process that does drop, and once it did, every metric read returned an empty
+string — which the wait loop read as "not there yet". Every round then reported
+an identical timeout duration. `metric` now re-establishes the tunnel on an
+empty read, and each round attaches fresh.
+
+**Counters read one at a time are not a snapshot.** `csv_row` originally
+fetched each bucket with its own HTTP request. At 23,000 queries a second the
+few milliseconds between two requests is a thousand queries, so differencing
+consecutive rows produced impossible values — a cumulative bucket appearing to
+grow faster than the `+Inf` total containing it. Per-interval latency went
+*negative*. One `/metrics` fetch per row now backs every field.
+
 ## Sizing
 
 kind taints the control-plane node, so by default only the worker is

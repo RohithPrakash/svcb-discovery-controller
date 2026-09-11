@@ -32,6 +32,14 @@ a breaking change for an operator.
 
 ### Changed
 
+- `scripts/index-benchmark.sh` — an A/B against the pre-index build that
+  isolates the cost of finding a Service's slices. No query load (it saturates
+  a core and buries the reconcile path) and the cache inflated with synthetic
+  EndpointSlice objects rather than pods (a pod-backed fleet cannot reach
+  enough slices to tell a scan from a lookup). CPU per 100 reconciles: the scan
+  goes 90 → 242 → 413 at 200/1000/3000 cached slices, the index 15 → 24 → 23.
+  18× cheaper at 3000 slices, and flat where the scan is linear.
+- `scripts/load-sweep.sh` and CSV output from the load test, for charting.
 - `scripts/load-test.sh` and `examples/dns_load.rs` — a churn load test that
   rolls and rescales a fleet of HTTP/3 `StatefulSet`s while querying the records
   they produce. Measured on a 2-node kind cluster: 40 Services under continuous

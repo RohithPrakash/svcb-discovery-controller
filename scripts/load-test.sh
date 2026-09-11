@@ -31,6 +31,10 @@ readonly REPLICAS="${REPLICAS:-3}"
 readonly DURATION="${DURATION:-180}"
 readonly SAMPLE_EVERY="${SAMPLE_EVERY:-15}"
 readonly KEEP="${KEEP:-0}"
+# Per-sample metrics, for charting. Every counter is cumulative since the pod
+# started, so a consumer differences consecutive rows to get rates.
+readonly CSV="${CSV:-}"
+readonly LABEL="${LABEL:-run}"
 
 readonly IMAGE="${IMAGE:-registry.k8s.io/pause:3.10}"
 readonly DIG_IMAGE="${DIG_IMAGE:-docker.io/library/alpine:3.21}"
@@ -190,11 +194,12 @@ controller_restarts() {
         2>/dev/null | awk '{ total += $1 } END { print total + 0 }'
 }
 
-# Working-set memory per controller replica, from the kubelet stats endpoint.
+# Working-set memory and CPU per controller replica, from the kubelet.
 #
 # `kubectl top` needs metrics-server, which a stock kind cluster does not have.
-# The kubelet's own summary API is always there.
-controller_memory() {
+# The kubelet's own summary API is always there. Emits one "MiB:milliCores"
+# pair per replica, space separated.
+controller_stats() {
     local node out=""
     for node in $(kubectl --context "${CTX}" get nodes -o name | cut -d/ -f2); do
         out+="$(kubectl --context "${CTX}" get --raw \
@@ -206,14 +211,45 @@ try:
 except (ValueError, OSError):
     sys.exit()
 for pod in summary.get("pods", []):
-    reference = pod.get("podRef", {})
-    if reference.get("name", "").startswith("h3-discovery-controller"):
-        used = pod.get("memory", {}).get("workingSetBytes")
-        if used:
-            print(f"{used / 1048576:.1f}MiB", end=" ")
+    if pod.get("podRef", {}).get("name", "").startswith("h3-discovery-controller"):
+        mib = (pod.get("memory", {}).get("workingSetBytes") or 0) / 1048576
+        milli = (pod.get("cpu", {}).get("usageNanoCores") or 0) / 1e6
+        print(f"{mib:.1f}:{milli:.0f}", end=" ")
 ' 2>/dev/null)"
     done
+    printf '%s' "${out:-0:0}"
+}
+
+# Just the memory figures, for the human-readable summary.
+controller_memory() {
+    local pair out=""
+    for pair in $(controller_stats); do out+="${pair%%:*}MiB "; done
     printf '%s' "${out:-unavailable}"
+}
+
+# Names of the controller pods actually serving traffic.
+#
+# A plain label selector also returns pods that are Terminating — after a
+# scale-down or a rollout they linger for a while with phase Running — and a
+# port-forward to one of those never answers.
+serving_pods() {
+    kubectl --context "${CTX}" -n kube-system get pods \
+        -l app.kubernetes.io/name=h3-discovery-controller -o json 2>/dev/null \
+        | python3 -c '
+import json, sys
+try:
+    listing = json.load(sys.stdin)
+except (ValueError, OSError):
+    raise SystemExit
+for pod in listing.get("items", []):
+    meta, status = pod.get("metadata", {}), pod.get("status", {})
+    if meta.get("deletionTimestamp"):
+        continue
+    if status.get("phase") != "Running":
+        continue
+    if all(c.get("ready") for c in status.get("containerStatuses", []) or [{}]):
+        print(meta["name"])
+'
 }
 
 start_port_forwards() {
@@ -226,15 +262,78 @@ start_port_forwards() {
         PIDS+=($!)
         PORTS+=("${port}")
         i=$((i + 1))
-    done < <(kubectl --context "${CTX}" -n kube-system get pods \
-        -l app.kubernetes.io/name=h3-discovery-controller \
-        -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')
+    done < <(serving_pods)
 
     sleep 3
     for port in "${PORTS[@]}"; do
         curl -sf --max-time 3 "http://127.0.0.1:${port}/metrics" >/dev/null \
             || { echo "error: metrics port-forward on ${port} is not answering" >&2; exit 1; }
     done
+}
+
+# Captures /metrics from every replica into one file.
+#
+# A CSV row must come from a single instant. Fetching each counter with its own
+# request looks harmless but is not: at twenty thousand queries a second, the
+# few milliseconds between two requests is a thousand queries, and differencing
+# buckets read at different instants produces impossible values — a cumulative
+# bucket appearing to grow faster than the total that contains it.
+snapshot() {
+    : > "${WORK}/snap"
+    local port
+    for port in "${PORTS[@]}"; do
+        curl -s --max-time 3 "http://127.0.0.1:${port}/metrics" >> "${WORK}/snap" 2>/dev/null
+    done
+}
+
+# Reads a metric from the current snapshot, summed across replicas.
+snap() {
+    awk -v n="$1" '$1 == n { total += $2 }
+        END { if (total == int(total)) printf "%d", total; else printf "%s", total }' \
+        "${WORK}/snap"
+}
+
+# Writes one row of every counter worth charting.
+csv_header() {
+    [ -n "${CSV}" ] || return 0
+    printf 'label,services,replicas,elapsed,records,reconcile_ok,reconcile_invalid,'          > "${CSV}"
+    printf 'svc_events,es_events,watch_restarts,answered,nodata,refused,formerr,'            >> "${CSV}"
+    printf 'lat_100us,lat_250us,lat_500us,lat_1ms,lat_2500us,lat_5ms,lat_10ms,lat_count,'    >> "${CSV}"
+    printf 'lat_sum,mem_mib,cpu_milli\n'                                                     >> "${CSV}"
+}
+
+csv_row() {
+    [ -n "${CSV}" ] || return 0
+    local elapsed="$1" mem=0 cpu=0 pair
+    for pair in $(controller_stats); do
+        mem="$(awk -v a="${mem}" -v b="${pair%%:*}" 'BEGIN { print a + b }')"
+        cpu=$((cpu + ${pair##*:}))
+    done
+
+    snapshot
+
+    printf '%s,%s,%s,%s,' "${LABEL}" "${SERVICES}" "${REPLICAS}" "${elapsed}"     >> "${CSV}"
+    printf '%s,%s,%s,' "$(snap h3_records)" \
+        "$(snap 'h3_reconcile_total{result="ok"}')" \
+        "$(snap 'h3_reconcile_total{result="invalid"}')"                          >> "${CSV}"
+    printf '%s,%s,%s,' "$(snap 'h3_watch_events_total{resource="service"}')" \
+        "$(snap 'h3_watch_events_total{resource="endpointslice"}')" \
+        "$(snap h3_watch_restarts_total)"                                         >> "${CSV}"
+    printf '%s,%s,%s,%s,' "$(snap 'h3_dns_queries_total{outcome="answered"}')" \
+        "$(snap 'h3_dns_queries_total{outcome="nodata"}')" \
+        "$(snap 'h3_dns_queries_total{outcome="refused"}')" \
+        "$(snap 'h3_dns_queries_total{outcome="formerr"}')"                       >> "${CSV}"
+    printf '%s,%s,%s,%s,%s,%s,%s,%s,' \
+        "$(snap 'h3_dns_query_duration_seconds_bucket{le="0.0001"}')" \
+        "$(snap 'h3_dns_query_duration_seconds_bucket{le="0.00025"}')" \
+        "$(snap 'h3_dns_query_duration_seconds_bucket{le="0.0005"}')" \
+        "$(snap 'h3_dns_query_duration_seconds_bucket{le="0.001"}')" \
+        "$(snap 'h3_dns_query_duration_seconds_bucket{le="0.0025"}')" \
+        "$(snap 'h3_dns_query_duration_seconds_bucket{le="0.005"}')" \
+        "$(snap 'h3_dns_query_duration_seconds_bucket{le="0.01"}')" \
+        "$(snap 'h3_dns_query_duration_seconds_bucket{le="+Inf"}')"               >> "${CSV}"
+    printf '%s,%s,%s\n' "$(snap h3_dns_query_duration_seconds_sum)" \
+        "${mem}" "${cpu}"                                                         >> "${CSV}"
 }
 
 # --- load generators --------------------------------------------------------
@@ -338,6 +437,9 @@ sleep 3
 query_file > "${WORK}/names"
 sed -i 's/ HTTPS$//' "${WORK}/names"
 
+csv_header
+csv_row 0
+
 deadline=$(( $(date +%s) + DURATION ))
 log "running churn + in-cluster dig + direct gRPC load for ${DURATION}s"
 churn_loop "${deadline}" &
@@ -357,6 +459,7 @@ printf '\n  %7s  %-13s  %-11s  %9s  %9s  %8s  %7s\n' \
 while [ "$(date +%s)" -lt "${deadline}" ]; do
     sleep "${SAMPLE_EVERY}"
     now=$(date +%s)
+    csv_row "$((DURATION - (deadline - now)))"
     printf '  %7s  %-13s  %-11s  %9s  %9s  %8s  %7s\n' \
         "$((DURATION - (deadline - now)))s" \
         "$(metric_each h3_records)" \
@@ -374,6 +477,7 @@ for i in $(seq 1 "${SERVICES}"); do
         --timeout=300s >/dev/null 2>&1 || true
 done
 sleep 15
+csv_row "$((DURATION + 30))"
 
 # --- results ----------------------------------------------------------------
 
