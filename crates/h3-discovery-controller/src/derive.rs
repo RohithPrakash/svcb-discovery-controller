@@ -6,13 +6,15 @@
 //! detection, record generation and ALPN aggregation — directly testable
 //! against hand-built objects.
 
+use std::borrow::Borrow;
+
 use k8s_openapi::api::core::v1::{Service, ServicePort};
 use k8s_openapi::api::discovery::v1::{Endpoint, EndpointSlice};
 
 use crate::alpn::{AlpnList, AlpnProtocol};
 use crate::error::ConfigError;
 use crate::fqdn::Fqdn;
-use crate::model::{H3Record, OwnerKey, RecordKind, RecordSet, TtlPolicy};
+use crate::model::{H3Record, OwnerKey, RecordKind, RecordSet, SliceKey, TtlPolicy};
 
 /// The label Kubernetes stamps on an `EndpointSlice` naming its Service.
 pub const SERVICE_NAME_LABEL: &str = "kubernetes.io/service-name";
@@ -83,6 +85,30 @@ pub fn owner_key(service: &Service) -> Option<OwnerKey> {
     let name = service.metadata.name.as_deref()?;
     let namespace = service.metadata.namespace.as_deref()?;
     Some(OwnerKey::new(namespace, name))
+}
+
+/// Returns the Service an `EndpointSlice` belongs to.
+///
+/// Reads the `kubernetes.io/service-name` label that the EndpointSlice
+/// controller stamps on every slice it manages. Slices without it are not
+/// managed by Kubernetes and own no records.
+#[must_use]
+pub fn slice_owner(slice: &EndpointSlice) -> Option<OwnerKey> {
+    let namespace = slice.metadata.namespace.as_deref()?;
+    let service = slice
+        .metadata
+        .labels
+        .as_ref()
+        .and_then(|labels| labels.get(SERVICE_NAME_LABEL))?;
+    Some(OwnerKey::new(namespace, service.clone()))
+}
+
+/// Returns the identity of `slice`, if it is fully named.
+#[must_use]
+pub fn slice_key(slice: &EndpointSlice) -> Option<SliceKey> {
+    let namespace = slice.metadata.namespace.as_deref()?;
+    let name = slice.metadata.name.as_deref()?;
+    Some(SliceKey::new(namespace, name))
 }
 
 /// Returns `true` if `service` is headless (`spec.clusterIP: None`).
@@ -217,23 +243,16 @@ fn is_ready(endpoint: &Endpoint) -> bool {
 ///
 /// Filtering here rather than trusting the caller keeps [`derive_records`] a
 /// total function of its arguments.
-fn slices_for<'a>(
+fn slices_for<'a, S: Borrow<EndpointSlice>>(
     owner: &OwnerKey,
-    slices: &'a [EndpointSlice],
+    slices: &'a [S],
 ) -> impl Iterator<Item = &'a EndpointSlice> {
-    let namespace = owner.namespace.clone();
-    let name = owner.name.clone();
+    let owner = owner.clone();
 
-    slices.iter().filter(move |slice| {
-        slice.metadata.namespace.as_deref() == Some(namespace.as_str())
-            && slice
-                .metadata
-                .labels
-                .as_ref()
-                .and_then(|labels| labels.get(SERVICE_NAME_LABEL))
-                .map(String::as_str)
-                == Some(name.as_str())
-    })
+    slices
+        .iter()
+        .map(Borrow::borrow)
+        .filter(move |slice| slice_owner(slice).as_ref() == Some(&owner))
 }
 
 /// Builds the complete record set for `service`.
@@ -248,15 +267,18 @@ fn slices_for<'a>(
 /// from `targetRef` would publish records that no `A` record backs.
 ///
 /// `slices` may contain slices for unrelated Services; they are filtered out.
+/// It is generic over `Borrow<EndpointSlice>` so the watch loop can hand over
+/// the `Arc`s the reflector already holds, rather than deep-copying every
+/// endpoint address on each reconcile.
 ///
 /// # Errors
 ///
 /// Returns a [`ConfigError`] if the Service's annotation is malformed, or if a
 /// generated name is not a valid FQDN — for instance a pod `hostname` long
 /// enough to push the total past 253 bytes.
-pub fn derive_records(
+pub fn derive_records<S: Borrow<EndpointSlice>>(
     service: &Service,
-    slices: &[EndpointSlice],
+    slices: &[S],
     ctx: &DeriveContext,
 ) -> Result<RecordSet, ConfigError> {
     let Some(owner) = owner_key(service) else {
@@ -432,6 +454,12 @@ mod tests {
         annotated, annotated_with, example_service, headless, port, service, slice, with_type,
     };
     use super::*;
+
+    /// An explicitly typed empty slice list.
+    ///
+    /// `derive_records` is generic over `Borrow<EndpointSlice>`, so a bare
+    /// `&[]` gives the compiler nothing to infer the element type from.
+    const NO_SLICES: &[EndpointSlice] = &[];
 
     fn context() -> DeriveContext {
         DeriveContext {
@@ -711,7 +739,7 @@ mod tests {
     #[test]
     fn cluster_ip_service_yields_one_record_at_30s() {
         let service = annotated(service("default", "my-svc", vec![]), "h3,h2");
-        let records = derive_records(&service, &[], &context()).unwrap();
+        let records = derive_records(&service, NO_SLICES, &context()).unwrap();
 
         assert_eq!(names(&records), vec!["my-svc.default.svc.cluster.local."]);
         let record = records.values().next().unwrap();
@@ -847,7 +875,8 @@ mod tests {
 
     #[test]
     fn an_unmatched_service_yields_no_records() {
-        let records = derive_records(&service("prod", "api", vec![]), &[], &context()).unwrap();
+        let records =
+            derive_records(&service("prod", "api", vec![]), NO_SLICES, &context()).unwrap();
         assert!(records.is_empty());
     }
 
@@ -857,7 +886,7 @@ mod tests {
         anonymous.metadata.name = None;
 
         assert!(
-            derive_records(&anonymous, &[], &context())
+            derive_records(&anonymous, NO_SLICES, &context())
                 .unwrap()
                 .is_empty()
         );
@@ -867,7 +896,7 @@ mod tests {
     fn a_malformed_annotation_propagates_as_an_error() {
         let service = annotated(service("prod", "api", vec![]), "bad\\alpn");
         assert!(matches!(
-            derive_records(&service, &[], &context()),
+            derive_records(&service, NO_SLICES, &context()),
             Err(ConfigError::AlpnProtocolInvalidByte { .. })
         ));
     }
@@ -929,7 +958,7 @@ mod tests {
 
         let cluster_ip = annotated(service("prod", "api", vec![]), "h3");
         assert_eq!(
-            derive_records(&cluster_ip, &[], &ctx)
+            derive_records(&cluster_ip, NO_SLICES, &ctx)
                 .unwrap()
                 .values()
                 .next()

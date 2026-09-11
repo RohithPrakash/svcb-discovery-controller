@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::{RawQuery, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use k8s_openapi::api::core::v1::Service;
@@ -111,7 +111,7 @@ impl FakeApiServer {
             .route("/api/v1/services", get(list_or_watch_services))
             .route(
                 "/api/v1/namespaces/{namespace}/services",
-                get(list_or_watch_services),
+                get(list_or_watch_services_in),
             )
             .route(
                 "/apis/discovery.k8s.io/v1/endpointslices",
@@ -119,7 +119,7 @@ impl FakeApiServer {
             )
             .route(
                 "/apis/discovery.k8s.io/v1/namespaces/{namespace}/endpointslices",
-                get(list_or_watch_slices),
+                get(list_or_watch_slices_in),
             )
             .with_state(FakeState {
                 services: services.clone(),
@@ -197,13 +197,15 @@ users:
         path
     }
 
-    /// Blocks until both watch streams are established.
+    /// Blocks until `expected` watch streams per resource are established.
     ///
     /// Pushing before a watcher has subscribed would drop the event, so tests
-    /// call this once after starting the controller.
-    pub async fn await_watchers(&self) {
-        await_until("both watch streams to open", || {
-            self.services.receiver_count() > 0 && self.slices.receiver_count() > 0
+    /// call this once after starting the controller. `expected` is the number
+    /// of watched scopes: a controller watching two namespaces opens two
+    /// streams per resource.
+    pub async fn await_watchers(&self, expected: usize) {
+        await_until("the watch streams to open", || {
+            self.services.receiver_count() >= expected && self.slices.receiver_count() >= expected
         })
         .await;
     }
@@ -247,27 +249,76 @@ fn is_watch(query: Option<&str>) -> bool {
     })
 }
 
-/// Serves `GET /api/v1/services` as either a list or a watch.
+/// Serves the cluster-wide `GET /api/v1/services`.
 async fn list_or_watch_services(
     State(state): State<FakeState>,
     RawQuery(query): RawQuery,
 ) -> Response {
-    if is_watch(query.as_deref()) {
-        watch_stream(state.services.subscribe())
-    } else {
-        empty_list("ServiceList", "v1")
-    }
+    serve(
+        state.services.subscribe(),
+        query.as_deref(),
+        None,
+        "ServiceList",
+        "v1",
+    )
 }
 
-/// Serves `GET /apis/discovery.k8s.io/v1/endpointslices`.
+/// Serves `GET /api/v1/namespaces/{namespace}/services`.
+async fn list_or_watch_services_in(
+    State(state): State<FakeState>,
+    Path(namespace): Path<String>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    serve(
+        state.services.subscribe(),
+        query.as_deref(),
+        Some(namespace),
+        "ServiceList",
+        "v1",
+    )
+}
+
+/// Serves the cluster-wide `GET /apis/discovery.k8s.io/v1/endpointslices`.
 async fn list_or_watch_slices(
     State(state): State<FakeState>,
     RawQuery(query): RawQuery,
 ) -> Response {
-    if is_watch(query.as_deref()) {
-        watch_stream(state.slices.subscribe())
+    serve(
+        state.slices.subscribe(),
+        query.as_deref(),
+        None,
+        "EndpointSliceList",
+        "discovery.k8s.io/v1",
+    )
+}
+
+/// Serves `GET /apis/discovery.k8s.io/v1/namespaces/{namespace}/endpointslices`.
+async fn list_or_watch_slices_in(
+    State(state): State<FakeState>,
+    Path(namespace): Path<String>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    serve(
+        state.slices.subscribe(),
+        query.as_deref(),
+        Some(namespace),
+        "EndpointSliceList",
+        "discovery.k8s.io/v1",
+    )
+}
+
+/// Dispatches a request to either a list or a namespace-filtered watch.
+fn serve(
+    receiver: broadcast::Receiver<WatchEvent>,
+    query: Option<&str>,
+    namespace: Option<String>,
+    kind: &str,
+    api_version: &str,
+) -> Response {
+    if is_watch(query) {
+        watch_stream(receiver, namespace)
     } else {
-        empty_list("EndpointSliceList", "discovery.k8s.io/v1")
+        empty_list(kind, api_version)
     }
 }
 
@@ -292,11 +343,29 @@ fn empty_list(kind: &str, api_version: &str) -> Response {
 }
 
 /// Streams watch events as the newline-delimited JSON the watch protocol uses.
-fn watch_stream(mut receiver: broadcast::Receiver<WatchEvent>) -> Response {
+///
+/// `namespace` filters the stream the way a real namespaced watch endpoint
+/// does. Without it every namespace's watcher would see every object, and a
+/// multi-namespace test could not tell scoping from its absence.
+fn watch_stream(
+    mut receiver: broadcast::Receiver<WatchEvent>,
+    namespace: Option<String>,
+) -> Response {
     let (sender, lines) = mpsc::channel::<Result<String, Infallible>>(64);
 
     tokio::spawn(async move {
         while let Ok(event) = receiver.recv().await {
+            if let Some(wanted) = namespace.as_deref() {
+                let actual = event
+                    .object
+                    .get("metadata")
+                    .and_then(|meta| meta.get("namespace"))
+                    .and_then(serde_json::Value::as_str);
+                if actual != Some(wanted) {
+                    continue;
+                }
+            }
+
             let line = json!({ "type": event.kind, "object": event.object }).to_string();
             if sender.send(Ok(format!("{line}\n"))).await.is_err() {
                 break;

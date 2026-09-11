@@ -34,6 +34,36 @@ impl fmt::Display for OwnerKey {
     }
 }
 
+/// Identifies one `EndpointSlice` object.
+///
+/// Structurally identical to [`OwnerKey`], and deliberately a separate type: an
+/// `OwnerKey` names the Service that *owns* records, a `SliceKey` names an
+/// object that contributes to them. Conflating them would let a slice name be
+/// used as an owner key without the compiler objecting.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SliceKey {
+    /// The slice's namespace.
+    pub namespace: String,
+    /// The slice's name.
+    pub name: String,
+}
+
+impl SliceKey {
+    /// Creates a slice key from a namespace and name.
+    pub fn new(namespace: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            namespace: namespace.into(),
+            name: name.into(),
+        }
+    }
+}
+
+impl fmt::Display for SliceKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.namespace, self.name)
+    }
+}
+
 /// Which flavour of record an entry is, which fixes its TTL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RecordKind {
@@ -188,6 +218,20 @@ mod tests {
         assert_eq!(owner.to_string(), "prod/http3-backend");
         assert_eq!(owner, OwnerKey::new("prod".to_owned(), "http3-backend"));
         assert_ne!(owner, OwnerKey::new("dev", "http3-backend"));
+    }
+
+    #[test]
+    fn slice_keys_display_as_namespace_slash_name() {
+        let key = SliceKey::new("prod", "http3-backend-abc");
+        assert_eq!(key.to_string(), "prod/http3-backend-abc");
+        assert_eq!(key, SliceKey::new("prod".to_owned(), "http3-backend-abc"));
+        assert_ne!(key, SliceKey::new("staging", "http3-backend-abc"));
+    }
+
+    #[test]
+    fn slice_keys_order_by_namespace_then_name() {
+        assert!(SliceKey::new("a", "z") < SliceKey::new("b", "a"));
+        assert!(SliceKey::new("a", "a") < SliceKey::new("a", "b"));
     }
 
     #[test]
