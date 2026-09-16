@@ -3,6 +3,9 @@ name: CI
 on:
   push:
     branches: [main, develop, "release/**", "hotfix/**"]
+    # Version tags run the full suite and are the only thing that moves
+    # `latest`. Without this the release tag triggered nothing at all.
+    tags: ["v*"]
   pull_request:
     branches: [main, develop]
 
@@ -156,6 +159,88 @@ jobs:
         with:
           name: sbom
           path: sbom.cdx.json
+
+  publish:
+    name: Publish to GHCR
+    runs-on: ubuntu-latest
+    # Every gate, not just the image scan: an image whose test suite failed
+    # must not reach the registry. The image is rebuilt rather than handed
+    # between jobs, but every layer comes from the build cache the `container`
+    # job populated, so this is a registry export and not a recompile.
+    #
+    # `commits` is deliberately absent. It only runs on pull requests, and a
+    # skipped dependency skips its dependents — listing it here would mean
+    # nothing is ever published.
+    needs: [lint, test, docs, supply-chain, container, e2e, manifests]
+    # What gets published, and nothing else:
+    #   main       a moving `main` tag plus an immutable `sha-` tag
+    #   v* tags    the semver tags and `latest`
+    #
+    # Pull requests build and scan the image but never push it, so a branch
+    # nobody has merged cannot put bytes in the registry. `release/**` and
+    # `hotfix/**` likewise run every gate and publish nothing; they become
+    # releases by being tagged.
+    if: >-
+      github.event_name == 'push' &&
+      (github.ref == 'refs/heads/main' ||
+       startsWith(github.ref, 'refs/tags/v'))
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Derive the image tags
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/rohithprakash/h3-discovery-controller
+          # `latest` is opt-in per-tag rather than inferred, so it only ever
+          # moves on a version tag and never on a branch build.
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+            # Only ever `main`, since no other branch reaches this job.
+            type=ref,event=branch
+            # The permanent handle for a main build. `main` moves on every
+            # push, so without this the digest it used to point at would be
+            # left untagged; with it, every main build stays addressable
+            # forever at `sha-<short>`.
+            type=sha,prefix=sha-,enable=${{ github.ref == 'refs/heads/main' }}
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          # Attestations are off deliberately: buildx stores them as extra
+          # manifests inside an index, so what lands in the registry stops
+          # being the plain single-platform image the `container` job
+          # scanned. The CycloneDX SBOM is published as a build artifact by
+          # that job instead.
+          provenance: false
+          sbom: false
+      - name: Summarise what was published
+        run: |
+          {
+            echo "### Published to GHCR"
+            echo
+            echo '```'
+            echo "${TAGS}"
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
 
   e2e:
     name: End-to-end on kind

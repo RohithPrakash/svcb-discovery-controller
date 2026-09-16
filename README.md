@@ -34,6 +34,22 @@ scripts/kind-up.sh && scripts/e2e.sh
 That creates a two-node kind cluster, builds and loads the image, patches
 CoreDNS, deploys the example workload and verifies the whole path with `dig`.
 
+## Images
+
+Published to `ghcr.io/rohithprakash/h3-discovery-controller`, built and scanned
+by CI and pushed only after every gate has passed.
+
+| Tag | Moves | Use |
+| --- | --- | --- |
+| `0.2.0` | never | pin a deployment to a release |
+| `0.2` | with each patch release | track patches within a minor |
+| `latest` | with each release | evaluation only |
+| `main` | with each merge | the current development head |
+| `sha-<short>` | never | pin to one exact `main` build |
+
+Pull requests are built and scanned but never published, so every tag in the
+registry corresponds to a commit that reached `main` or was released.
+
 ## What triggers a record
 
 Either signature on a `Service` is enough:
