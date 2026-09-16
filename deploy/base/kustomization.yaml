@@ -23,5 +23,5 @@ resources:
   - networkpolicy.yaml
 
 images:
-  - name: ghcr.io/rohithp/h3-discovery-controller
+  - name: ghcr.io/rohithprakash/h3-discovery-controller
     newTag: 0.2.0
