@@ -114,8 +114,8 @@ Two details are easy to get wrong, and both fail loudly:
 
 - **The `grpc` upstream must be an IP, not a name.** CoreDNS parses it with
   `parse.HostPortOrFile`, which requires `net.ParseIP` to succeed. Naming the
-  Service instead is rejected at config-parse time with *"not an IP
-  address or file"* and CoreDNS crash-loops. The controller Service therefore
+  Service instead is rejected at config-parse time with *"not an IP address or
+  file"*, and CoreDNS crash-loops. The controller Service therefore
   has a pinned `clusterIP`, and `scripts/kind-up.sh` substitutes the address the
   cluster actually allocated.
 - **Backslashes in the regex are doubled.** The Caddyfile lexer consumes one
@@ -126,15 +126,15 @@ External names are unaffected: the view expression is scoped to
 `svc.cluster.local`, so an `HTTPS` query for `api.example.com` never enters the
 first block and resolves through `forward` as usual.
 
-> **On the shadow-domain pattern.** An alternative design intercepts HTTPS
-> queries with the `template` plugin and CNAME-ing them to a `.h3.` shadow zone.
-> That does not resolve end to end: `template` returns a bare CNAME, and nothing
-> chases it — CoreDNS does not chase CNAMEs across server blocks, and pod stub
-> resolvers do not chase at all. `dig HTTPS my-svc…` would return a CNAME and no
-> HTTPS record. The configuration is preserved in
+> **On the shadow-domain alternative.** A different approach is to intercept
+> HTTPS queries with the `template` plugin and CNAME them into a `.h3.` shadow
+> zone. It does not resolve end to end: `template` returns a bare CNAME, and
+> nothing chases it — CoreDNS does not chase CNAMEs across server blocks, and pod
+> stub resolvers do not chase at all. `dig HTTPS my-svc…` would return a CNAME
+> and no HTTPS record. It is kept in
 > [`corefile-shadow-domain.yaml`](deploy/coredns/corefile-shadow-domain.yaml)
-> with that caveat documented, and the controller still supports it via
-> `--shadow-suffix=h3`.
+> with that caveat documented, since it does work behind a full recursive
+> resolver, and the controller still supports it via `--shadow-suffix=h3`.
 
 ## Answering behaviour
 
@@ -160,7 +160,7 @@ configuration the way Kubernetes tooling expects.
 |---|---|---|
 | `--cluster-domain` | `H3_CLUSTER_DOMAIN` | `cluster.local` |
 | `--alpn-annotation` | `H3_ALPN_ANNOTATION` | `dns.k8s.io/alpn` |
-| `--namespace` | `H3_NAMESPACE` | all namespaces |
+| `--namespace` | `H3_NAMESPACE` | all namespaces (repeatable, comma-separated) |
 | `--ttl-cluster-ip` | `H3_TTL_CLUSTER_IP` | `30` |
 | `--ttl-headless` | `H3_TTL_HEADLESS` | `5` |
 | `--ttl-negative` | `H3_TTL_NEGATIVE` | `5` |
@@ -170,13 +170,51 @@ configuration the way Kubernetes tooling expects.
 | `--log-format` | `H3_LOG_FORMAT` | `json` |
 | `--log-filter` | `H3_LOG_FILTER` | `info` |
 
+## Scoping the watch
+
+By default the controller watches every namespace. `--namespace` narrows that,
+and is repeatable or comma-separated:
+
+```bash
+--namespace prod --namespace staging     # equivalent to
+--namespace prod,staging                 # equivalent to
+H3_NAMESPACE=prod,staging
+```
+
+Each namespace gets its own watch stream and its own reflector cache, because a
+reflector `Writer` is consumed by the stream it feeds and cannot be shared.
+Readiness waits for *every* cache, so a replica never serves a partial view.
+
+The flag narrows what the controller **watches**, not what it is **permitted**
+to read — the base install grants cluster-wide `list`/`watch`. To narrow both,
+use the overlay:
+
+```bash
+kubectl apply -k deploy/overlays/namespaced
+```
+
+It deletes the `ClusterRole`/`ClusterRoleBinding` and installs a `Role` and
+`RoleBinding` in each watched namespace instead. If you previously applied the
+base to this cluster, remove its cluster-wide RBAC afterwards — `kubectl apply`
+never deletes what it is not given, so it would survive and the controller would
+still hold cluster-wide read access while looking scoped:
+
+```bash
+kubectl delete clusterrole,clusterrolebinding h3-discovery-controller
+```
+ Edit both `rbac.yaml` and the
+`--namespace` argument in its `kustomization.yaml` to change the set — a
+namespace in the argument without a matching `Role` makes the watch fail with a
+403.
+
 ## Observability
 
 `GET /healthz` (liveness), `GET /readyz` (fails until both reflector caches have
 listed) and `GET /metrics` on port 8080.
 
-`h3_dns_query_duration_seconds` is bucketed around the `< 1ms` budget, so
-the SLO is readable directly off `…_bucket{le="0.001"}`. Also exported:
+`h3_dns_query_duration_seconds` is bucketed around the `< 1ms` resolution
+budget, so the SLO is readable directly off `…_bucket{le="0.001"}`. Also
+exported:
 `h3_dns_queries_total{outcome}`, `h3_reconcile_total{result}`,
 `h3_watch_events_total{resource}`, `h3_records`, `h3_owner_services`,
 `h3_watch_restarts_total` and `h3_ready`.
@@ -206,8 +244,15 @@ cargo llvm-cov nextest --all-features --fail-under-lines 97
 scripts/security-scan.sh
 ```
 
-179 tests, ~98.5% line coverage. See [docs/TESTING.md](docs/TESTING.md) for the
+207 tests, ~98.6% line coverage. See [docs/TESTING.md](docs/TESTING.md) for the
 strategy and what the remaining uncovered lines are.
+
+```bash
+scripts/load-test.sh     # churn load test against a live kind cluster
+```
+
+40 Services under continuous rollout sustained 22.8k qps with a 20.8µs mean
+resolution and no restarts — see [docs/LOAD-TESTING.md](docs/LOAD-TESTING.md).
 
 Contribution conventions — git flow, Conventional Commits, SemVer — are in
 [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -216,7 +261,8 @@ Contribution conventions — git flow, Conventional Commits, SemVer — are in
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — design decisions and why
 - [docs/TESTING.md](docs/TESTING.md) — test strategy and coverage
-- [docs/CILIUM.md](docs/CILIUM.md) — the eBPF data plane
+- [docs/LOAD-TESTING.md](docs/LOAD-TESTING.md) — churn load test and results
+- [docs/CILIUM.md](docs/CILIUM.md) — running on a Cilium eBPF data plane
 - [CHANGELOG.md](CHANGELOG.md)
 
 ## Licence

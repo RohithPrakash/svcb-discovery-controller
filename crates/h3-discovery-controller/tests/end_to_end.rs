@@ -68,7 +68,7 @@ impl Fixture {
         })
         .await;
 
-        api.await_watchers().await;
+        api.await_watchers(1).await;
 
         let dns = DnsServiceClient::connect(format!("http://127.0.0.1:{grpc_port}"))
             .await
@@ -133,10 +133,13 @@ fn alpn_of(message: &Message) -> Option<Vec<String>> {
     })
 }
 
-/// Reserves and immediately releases a port, returning its number.
+/// Reserves a port by binding it, reading the number, and closing it.
 ///
-/// A small race remains between release and rebind, but it is far less flaky
-/// than a fixed port in a suite that runs tests concurrently.
+/// There is a window between the close and the real server's bind. Nothing in
+/// this suite can lose that race, because `.config/nextest.toml` runs this
+/// binary's tests one at a time — nextest gives every test its own process, so
+/// no in-process registry could coordinate them, and the ports handed out to
+/// two concurrent tests really did collide.
 async fn free_port() -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -198,6 +201,27 @@ fn example_service() -> Service {
         spec: Some(ServiceSpec {
             cluster_ip: Some("None".to_owned()),
             ports: Some(vec![port(443, "TCP", "h2"), port(443, "UDP", "h3")]),
+            ..ServiceSpec::default()
+        }),
+        ..Service::default()
+    }
+}
+
+/// Builds an annotated `ClusterIP` Service in `namespace`.
+fn annotated_service(namespace: &str, name: &str) -> Service {
+    Service {
+        metadata: ObjectMeta {
+            name: Some(name.to_owned()),
+            namespace: Some(namespace.to_owned()),
+            annotations: Some(BTreeMap::from([(
+                "dns.k8s.io/alpn".to_owned(),
+                "h3,h2".to_owned(),
+            )])),
+            resource_version: Some("7".to_owned()),
+            ..ObjectMeta::default()
+        },
+        spec: Some(ServiceSpec {
+            cluster_ip: Some("10.96.0.20".to_owned()),
             ..ServiceSpec::default()
         }),
         ..Service::default()
@@ -273,10 +297,12 @@ async fn serves_the_expected_records_over_the_coredns_contract() {
     fixture
         .api
         .push_service(WatchEvent::service_added(&example_service()));
-    fixture.api.push_slice(WatchEvent::slice_added(&example_slice(
-        &[("web-0", true), ("web-1", true)],
-        "4",
-    )));
+    fixture
+        .api
+        .push_slice(WatchEvent::slice_added(&example_slice(
+            &[("web-0", true), ("web-1", true)],
+            "4",
+        )));
 
     // The expected output state, verified through a real gRPC call.
     assert_eq!(
@@ -305,7 +331,10 @@ async fn headless_records_carry_the_five_second_ttl() {
         .push_service(WatchEvent::service_added(&example_service()));
     fixture
         .api
-        .push_slice(WatchEvent::slice_added(&example_slice(&[("web-0", true)], "4")));
+        .push_slice(WatchEvent::slice_added(&example_slice(
+            &[("web-0", true)],
+            "4",
+        )));
 
     fixture
         .await_alpn("web-0.http3-backend.prod.svc.cluster.local.")
@@ -348,10 +377,12 @@ async fn scaling_down_retracts_the_departed_pod_record() {
     fixture
         .api
         .push_service(WatchEvent::service_added(&example_service()));
-    fixture.api.push_slice(WatchEvent::slice_added(&example_slice(
-        &[("web-0", true), ("web-1", true)],
-        "4",
-    )));
+    fixture
+        .api
+        .push_slice(WatchEvent::slice_added(&example_slice(
+            &[("web-0", true), ("web-1", true)],
+            "4",
+        )));
     fixture
         .await_alpn("web-1.http3-backend.prod.svc.cluster.local.")
         .await;
@@ -382,10 +413,12 @@ async fn an_endpoint_going_unready_retracts_its_record() {
     fixture
         .api
         .push_service(WatchEvent::service_added(&example_service()));
-    fixture.api.push_slice(WatchEvent::slice_added(&example_slice(
-        &[("web-0", true), ("web-1", true)],
-        "4",
-    )));
+    fixture
+        .api
+        .push_slice(WatchEvent::slice_added(&example_slice(
+            &[("web-0", true), ("web-1", true)],
+            "4",
+        )));
     fixture
         .await_alpn("web-1.http3-backend.prod.svc.cluster.local.")
         .await;
@@ -411,7 +444,10 @@ async fn deleting_a_service_retracts_every_record_it_owned() {
         .push_service(WatchEvent::service_added(&example_service()));
     fixture
         .api
-        .push_slice(WatchEvent::slice_added(&example_slice(&[("web-0", true)], "4")));
+        .push_slice(WatchEvent::slice_added(&example_slice(
+            &[("web-0", true)],
+            "4",
+        )));
     fixture
         .await_alpn("web-0.http3-backend.prod.svc.cluster.local.")
         .await;
@@ -516,7 +552,7 @@ async fn dns_resolution_stays_inside_the_one_millisecond_budget() {
 
     // Resolution is budgeted at `< 1ms`. The histogram measures only the
     // controller's own work, excluding gRPC transport, which is exactly the
-    // quantity the NFR constrains.
+    // quantity that budget constrains.
     let metrics = fixture.metrics().await;
     let under_1ms = bucket(&metrics, "0.001");
     let total = bucket(&metrics, "+Inf");
@@ -615,7 +651,7 @@ async fn a_namespace_scoped_watch_serves_only_that_namespace() {
         async move { get_status(&url).await == Some(200) }
     })
     .await;
-    api.await_watchers().await;
+    api.await_watchers(1).await;
 
     let mut fixture = Fixture {
         api: std::sync::Arc::clone(&api),
@@ -666,11 +702,18 @@ async fn the_shipped_binary_starts_from_a_kubeconfig_and_serves_probes() {
         .expect("spawn the controller binary");
 
     let http = format!("http://127.0.0.1:{http_port}");
-    await_until_async("the spawned binary to report ready", || {
-        let url = format!("{http}/readyz");
-        async move { get_status(&url).await == Some(200) }
-    })
-    .await;
+    for attempt in 0..500_u32 {
+        // Check for an early exit first: a crashed child would otherwise show up
+        // only as a readiness timeout, hiding the actual reason.
+        if let Some(status) = child.try_wait().expect("poll the controller") {
+            panic!("the controller exited during startup with {status:?}");
+        }
+        if get_status(&format!("{http}/readyz")).await == Some(200) {
+            break;
+        }
+        assert!(attempt < 499, "the spawned binary never reported ready");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 
     assert_eq!(get_status(&format!("{http}/healthz")).await, Some(200));
 
@@ -692,6 +735,75 @@ async fn the_shipped_binary_starts_from_a_kubeconfig_and_serves_probes() {
     );
 
     let _ = std::fs::remove_file(&kubeconfig);
+}
+
+#[tokio::test]
+async fn two_namespaces_are_watched_and_a_third_is_not() {
+    let api = FakeApiServer::start().await;
+    let grpc_port = free_port().await;
+    let http_port = free_port().await;
+
+    let config = Config::try_parse_for_test(&[
+        "--namespace",
+        "prod,staging",
+        "--grpc-addr",
+        &format!("127.0.0.1:{grpc_port}"),
+        "--http-addr",
+        &format!("127.0.0.1:{http_port}"),
+    ]);
+
+    let client = api.client();
+    tokio::spawn(async move {
+        let _ = h3_discovery_controller::run_with_client(config, client).await;
+    });
+
+    let http = format!("http://127.0.0.1:{http_port}");
+    await_until_async("the multi-namespace controller to report ready", || {
+        let url = format!("{http}/readyz");
+        async move { get_status(&url).await == Some(200) }
+    })
+    .await;
+
+    // Two scopes means two watch streams per resource, and readiness waits for
+    // every one of them.
+    api.await_watchers(2).await;
+
+    let mut fixture = Fixture {
+        api: std::sync::Arc::clone(&api),
+        dns: DnsServiceClient::connect(format!("http://127.0.0.1:{grpc_port}"))
+            .await
+            .expect("connect"),
+        http,
+    };
+
+    for namespace in ["prod", "staging"] {
+        fixture
+            .api
+            .push_service(WatchEvent::service_added(&annotated_service(
+                namespace, "api",
+            )));
+    }
+    fixture
+        .api
+        .push_service(WatchEvent::service_added(&annotated_service("dev", "api")));
+
+    for namespace in ["prod", "staging"] {
+        assert_eq!(
+            fixture
+                .await_alpn(&format!("api.{namespace}.svc.cluster.local."))
+                .await,
+            vec!["h3", "h2"],
+            "{namespace} is watched and must resolve"
+        );
+    }
+
+    let unwatched = fixture
+        .ask("api.dev.svc.cluster.local.", RecordType::HTTPS)
+        .await;
+    assert!(
+        alpn_of(&unwatched).is_none(),
+        "an unwatched namespace must publish nothing: {unwatched:?}"
+    );
 }
 
 /// Test-only `Config` construction, so each test does not repeat the argv shim.

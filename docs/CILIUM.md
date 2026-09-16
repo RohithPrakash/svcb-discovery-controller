@@ -1,8 +1,8 @@
 # Cilium and the QUIC data plane
 
-This controller is designed to run alongside Cilium as a full `kube-proxy` replacement, for SocketLB and
-Maglev consistent hashing on UDP flows. This note explains what that buys, and
-why the e2e suite does not require it.
+This controller is designed to run alongside Cilium as a full `kube-proxy`
+replacement, for SocketLB and Maglev consistent hashing on UDP flows. This note
+explains what that buys, and why the e2e suite does not require it.
 
 ## What Cilium changes, and what it does not
 

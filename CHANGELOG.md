@@ -9,6 +9,97 @@ a breaking change for an operator.
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-09-16
+
+Namespace scoping that is real rather than cosmetic, and a Service-name index
+that replaces a per-event scan of the whole slice cache.
+
+Existing deployments are unaffected: `--namespace prod` and `H3_NAMESPACE=prod`
+parse exactly as before, and the base install is unchanged.
+
+### Added
+
+- **`--namespace` accepts a list.** Repeatable or comma-separated
+  (`--namespace prod,staging`, `H3_NAMESPACE=prod,staging`). Each namespace gets
+  its own watch stream and reflector cache, since a reflector `Writer` cannot be
+  shared between streams, and readiness waits for all of them so a replica never
+  serves a partial view.
+- **`deploy/overlays/namespaced`** — a namespace-scoped install. `--namespace`
+  alone narrows what the controller *watches*, not what it is *permitted* to
+  read; the base `ClusterRole` still covers every namespace. The overlay deletes
+  the cluster-wide RBAC and installs a `Role`/`RoleBinding` per watched
+  namespace instead.
+- **A Service-name index over the `EndpointSlice` caches** (`index.rs`).
+  Reconciling a Service used to scan every cached slice, on every event for
+  either resource — a linear pass exactly when events arrive in bursts. It is
+  now one hash lookup plus one cache lookup per slice the Service owns. A
+  reverse map handles a slice being relabelled onto a different Service, which
+  the old scan got wrong: the previous owner is reported so it stops publishing
+  a pod record it no longer backs. The index is rebuilt on relist, for the same
+  reason the record store needs `retain_owners`.
+- **`scripts/load-test.sh` and `examples/dns_load.rs`** — a churn load test that
+  rolls and rescales a fleet of HTTP/3 `StatefulSet`s while querying the records
+  they produce. On a 2-node kind cluster: 40 Services under continuous rollout,
+  3,150 reconciles, 4.1M queries at 22.8k qps, 20.8µs mean resolution, nothing
+  above 5ms, 3–4 MiB resident, no restarts.
+- **`scripts/index-benchmark.sh`** — an A/B against the pre-index build that
+  isolates the cost of finding a Service's slices. CPU per 100 reconciles: the
+  scan goes 90 → 242 → 413 at 200/1000/3000 cached slices, the index
+  15 → 24 → 23. 18× cheaper at 3000 slices, and flat where the scan is linear.
+- **`scripts/load-sweep.sh`** and CSV output from the load test, with the raw
+  data for both experiments committed under `docs/`.
+
+### Changed
+
+- `derive_records` is generic over `Borrow<EndpointSlice>`, so the watch loop
+  hands over the `Arc`s the reflector already holds instead of deep-copying
+  every endpoint address on each reconcile. Existing callers are unaffected.
+- The test API server now filters namespaced watch endpoints by namespace, so a
+  multi-namespace test can tell scoping from its absence.
+- Documentation no longer cites an external specification the repository does
+  not contain.
+
+### Fixed
+
+- The end-to-end tests were intermittently flaky — roughly one run in four, in a
+  different test each time. Each starts a controller on a port reserved by
+  binding, reading the number and closing it, and nextest runs every test in its
+  own process, so two concurrent tests could be handed the same port; the loser's
+  controller exited with a bind error and the test reported only a readiness
+  timeout. The `end_to_end` binary now runs single-threaded via
+  `.config/nextest.toml`, and the tests detect a controller that exits during
+  startup instead of waiting out the timeout.
+- `scripts/e2e.sh` installed `bind-tools` into Alpine at test time, putting a
+  package mirror on the critical path of every assertion — when the CDN was
+  briefly unreachable the whole suite exited silently, because `set -e` turned
+  the failed install into an early exit with no output. It now uses an image
+  that already ships a modern `dig`; `jessie-dnsutils` is not an option, as its
+  `dig` predates RFC 9460 and rejects type `HTTPS` outright.
+- `scripts/e2e.sh` read query output with `kubectl run --rm --attach`, which
+  races a container that runs `dig` and exits immediately: attach could connect
+  after the output was gone, so a random assertion would fail with "no record
+  returned". Installing a package had been masking it by giving attach time to
+  connect. Queries now run to completion and are read from the pod log.
+- Two measurement bugs in the benchmark tooling, both of which produced
+  plausible wrong numbers: a dropped `port-forward` read as an empty string that
+  the wait loop took for "not yet", and fetching each histogram bucket with its
+  own request meant a CSV row was not a snapshot — at 23k qps that made
+  per-interval latency come out negative.
+
+### Security
+
+- **rustls updated to 0.23.45** for RUSTSEC-2026-0285: TLS 1.3 handshake
+  messages were accepted across encryption-level boundaries, so a peer could
+  send in plaintext messages that should have been encrypted. The handshake
+  transcript stays authenticated, so this is not a path to altering or
+  completing a handshake, but rustls is on the controller's API-server
+  connection and the fix was available. Caught by the release gate.
+- The example `StatefulSet` in `deploy/examples/` now carries the same hardened
+  security context as the controller — non-root, read-only root filesystem, all
+  capabilities dropped, `RuntimeDefault` seccomp. Trivy's misconfiguration
+  scanner flagged it, and an example manifest gets copied, so it should not be
+  the thing that teaches someone to ship a default security context.
+
 ## [0.1.1] — 2026-08-28
 
 Deployment fixes found by running 0.1.0 on a live cluster. The controller
@@ -42,8 +133,8 @@ binary is unchanged.
 
 ## [0.1.0] — 2026-08-28
 
-Initial release. Implements the HTTP/3 DNS discovery controller, except the
-optional validating admission webhook.
+Initial release of the HTTP/3 DNS discovery controller. Everything in scope is
+implemented except the optional validating admission webhook.
 
 ### Added
 
@@ -51,19 +142,19 @@ optional validating admission webhook.
   and the implicit signature of a TCP and a UDP port sharing a number where the
   UDP port declares `appProtocol: h3` or `quic`. The annotation takes precedence
   so it can narrow what the ports imply.
-- **Record generation** — one `HTTPS` record per `ClusterIP` Service;
-  a base record plus one per ready endpoint for headless Services and
-  `StatefulSet`s. ALPN lists are normalised with HTTP/3 first.
-- **TTL policy** — 30s for `ClusterIP`, 5s for headless and per-pod
-  records; all configurable.
-- **Fast removal** — deletes, scale-downs and ready→unready
-  transitions retract records on the watch event, with no resync delay.
-- **gRPC data plane** — CoreDNS's `DnsService` contract, backed by a lock-striped
-  `DashMap`. No `ConfigMap` syncing.
-- **Shadow-suffix support** — `--shadow-suffix` strips a trailing
-  label before lookup, for the alternate CoreDNS configuration.
-- **CoreDNS configurations** — a `view`-plugin Corefile as the default, and the
-  a `template`/CNAME Corefile as a documented alternate.
+- **Record generation** — one `HTTPS` record per `ClusterIP` Service; a base
+  record plus one per ready endpoint for headless Services and `StatefulSet`s.
+  ALPN lists are normalised with HTTP/3 first.
+- **TTL policy** — 30s for `ClusterIP`, 5s for headless and per-pod records;
+  all configurable.
+- **Fast removal** — deletes, scale-downs and ready→unready transitions
+  retract records on the watch event, with no resync delay.
+- **gRPC data plane** — CoreDNS's `DnsService` contract, backed by a
+  lock-striped `DashMap`. No `ConfigMap` syncing.
+- **Shadow-suffix support** — `--shadow-suffix` strips a trailing label before
+  lookup, for the alternate CoreDNS configuration.
+- **CoreDNS configurations** — a `view`-plugin Corefile as the default, and a
+  `template`/CNAME Corefile as a documented alternate.
 - **Observability** — `/healthz`, `/readyz` gated on reflector sync, and
   Prometheus metrics including a latency histogram bucketed around the `< 1ms`
   resolution budget.
@@ -75,16 +166,16 @@ optional validating admission webhook.
 ### Changed
 
 - **The default CoreDNS configuration is not the shadow-domain pattern.** That
-  shadow-domain pattern has the `template` plugin answer with a bare CNAME to
-  `<name>.h3.`, and nothing chases it: CoreDNS does not chase CNAMEs across
-  server blocks, and pod stub resolvers do not chase at all. A client would
-  receive a CNAME and no `HTTPS` record. The `view` plugin routes on
-  `type() == 'HTTPS'` before the `kubernetes` plugin runs and needs no CNAME
-  chase. The shadow-domain Corefile ships as a documented alternate.
+  approach has the `template` plugin answer with a bare CNAME to `<name>.h3.`,
+  and nothing chases it: CoreDNS does not chase CNAMEs across server blocks, and
+  pod stub resolvers do not chase at all. A client would receive a CNAME and no
+  `HTTPS` record. The `view` plugin routes on `type() == 'HTTPS'` before the
+  `kubernetes` plugin runs and needs no CNAME chase. The shadow-domain Corefile
+  ships as a documented alternate.
 - **Shadow-suffix stripping is label-wise.** The obvious
-  `trim_end_matches("h3.")`, which strips repeatedly and matches on bytes rather
-  than labels, so `…local.h3.h3.` and `foo-h3.` are both mangled. A single
-  label-wise removal is used instead.
+  `trim_end_matches("h3.")` strips repeatedly and matches on bytes rather than
+  labels, so `…local.h3.h3.` and `foo-h3.` are both mangled. A single label-wise
+  removal is used instead.
 
 ### Security
 
@@ -96,11 +187,12 @@ optional validating admission webhook.
 
 ### Not implemented
 
-- **Validating admission webhook**. The validation
-  rules it describes are enforced by the controller at reconcile time — a
-  malformed annotation retracts the Service's records and is logged and counted
-  — but rejection is asynchronous rather than at admission.
+- **Validating admission webhook** (optional). Its validation rules are
+  enforced by the controller at reconcile time — a malformed annotation
+  retracts the Service's records and is logged and counted — but rejection is
+  asynchronous rather than at admission.
 
-[Unreleased]: https://github.com/rohithp/h3-discovery-controller/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/rohithp/h3-discovery-controller/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/rohithp/h3-discovery-controller/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/rohithp/h3-discovery-controller/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/rohithp/h3-discovery-controller/releases/tag/v0.1.0

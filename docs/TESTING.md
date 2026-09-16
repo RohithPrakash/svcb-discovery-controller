@@ -1,6 +1,6 @@
 # Testing
 
-179 tests, ~98.5% line coverage, no mocking of the controller's own code.
+207 tests, ~98.6% line coverage, no mocking of the controller's own code.
 
 ```bash
 cargo nextest run --all-features
@@ -9,7 +9,7 @@ cargo llvm-cov nextest --all-features --fail-under-lines 97
 
 ## Three layers
 
-**Unit tests** (`src/**`, 160 tests) cover the pure logic — ALPN parsing and
+**Unit tests** (`src/**`, 186 tests) cover the pure logic — ALPN parsing and
 ordering, FQDN construction and suffix stripping, trigger classification, record
 generation, store semantics, DNS wire encoding, metrics rendering. These are
 fast because `derive.rs` and `codec.rs` have no I/O; they take hand-built
@@ -20,12 +20,30 @@ fast because `derive.rs` and `codec.rs` have no I/O; they take hand-built
 produces. That exercises the actual event dispatch — including `Init`/`InitDone`
 relist handling — without HTTP.
 
-**End-to-end tests** (`tests/end_to_end.rs`, 15 tests) start the whole
+**End-to-end tests** (`tests/end_to_end.rs`, 16 tests) start the whole
 controller against a fake API server and drive it the way CoreDNS and the
 kubelet do: real gRPC `DnsService` calls and real HTTP probes. Nothing inside
 the controller is stubbed. One test goes further and spawns the compiled binary
 as a subprocess with a `KUBECONFIG`, then terminates it with `SIGTERM` — which
 covers `main`, argument parsing, `Client::try_default` and graceful shutdown.
+
+## Why the end-to-end tests run one at a time
+
+`.config/nextest.toml` puts the `end_to_end` binary in a single-threaded test
+group. Each of its tests starts a controller and a fake API server on ephemeral
+ports, and a port is reserved by binding it, reading the number and closing it —
+so there is a window before the real server binds for real.
+
+Nextest gives every test its own process, which means no in-process registry can
+coordinate the allocation; two concurrently running tests really were handed the
+same port, and the loser's controller exited with a bind error. That surfaced
+only as *"timed out waiting for the controller to report ready"*, in a different
+test each time, at roughly one run in four.
+
+Serialising costs about a second — the suite goes from 0.19s to 1.24s — and the
+unit tests still run fully parallel. The tests also now poll `Child::try_wait`
+while waiting for readiness, so a controller that dies during startup reports
+its exit status instead of timing out silently.
 
 ## Why a fake API server rather than mocks
 
@@ -69,19 +87,26 @@ Some tests exist to pin down a subtlety rather than a feature:
 - `lookups_are_case_insensitive_and_the_answer_echoes_the_query_casing` builds
   the DNS query byte by byte, because `Name::from_utf8` lowercases as it parses
   and would hide the property under test.
+- `relabelling_a_slice_retracts_the_old_services_pod_record` and
+  `deleting_uses_the_recorded_owner_not_the_current_label` pin the case the
+  index's reverse map exists for. A scan over the cache gets both wrong.
+- `concurrent_writers_do_not_deadlock` in `index.rs` guards the one place that
+  reads a `DashMap` entry and then removes it — doing that under a single guard
+  deadlocks.
 
 ## Coverage
 
 | File | Lines |
 |---|---|
 | `alpn.rs`, `config.rs`, `derive.rs`, `error.rs`, `health.rs`, `fqdn.rs`, `model.rs`, `state.rs`, `telemetry.rs` | 100% |
+| `index.rs` | 99.6% |
 | `metrics.rs` | 99.6% |
-| `watch.rs` | 98.4% |
+| `watch.rs` | 98.3% |
 | `dns/codec.rs` | 97.2% |
 | `dns/grpc.rs` | 96.4% |
+| `lib.rs` | 84.3% |
 | `main.rs` | 79.5% |
-| `lib.rs` | 74.7% |
-| **Total** | **98.5%** |
+| **Total** | **98.6%** |
 
 ### What is not covered, and why
 
@@ -113,4 +138,5 @@ returns. The dead branch was removed rather than tested.
 exactly as a workload would — nothing talks to the controller directly. It
 covers record content and TTLs for both Service types, per-pod records, that
 non-matching Services publish nothing, that `A`/`SRV` still resolve through the
-`kubernetes` plugin, that external `HTTPS` queries bypass the view block, and that scaling down retracts a pod record.
+`kubernetes` plugin, that external `HTTPS` queries bypass the view block, and
+that scaling down retracts a pod record.

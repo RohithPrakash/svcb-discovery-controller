@@ -1,5 +1,5 @@
-# The worked example: a headless HTTP/3 Service, plus the StatefulSet that gives it the `web-0`/`web-1`
-# hostnames the per-pod records are built from.
+# The worked example: a headless HTTP/3 Service, plus the StatefulSet that gives
+# it the `web-0`/`web-1` hostnames the per-pod records are built from.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -82,6 +82,15 @@ spec:
         app: web
     spec:
       terminationGracePeriodSeconds: 2
+      # Hardened to the same standard as the controller itself. An example
+      # manifest gets copied, so it should not be the thing that teaches
+      # someone to ship a default security context.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         # The controller derives records from the Service and EndpointSlice
         # objects, never from the pods themselves, so any image that stays up
@@ -94,3 +103,9 @@ spec:
               memory: 8Mi
             limits:
               memory: 16Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            privileged: false
+            capabilities:
+              drop: ["ALL"]

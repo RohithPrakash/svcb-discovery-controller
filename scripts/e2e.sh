@@ -9,7 +9,13 @@ set -euo pipefail
 readonly CLUSTER="${CLUSTER:-h3-discovery}"
 readonly CTX="kind-${CLUSTER}"
 readonly NS=prod
-readonly DIG_IMAGE="${DIG_IMAGE:-docker.io/library/alpine:3.21}"
+# An image that already ships `dig`. The previous default installed
+# `bind-tools` into Alpine at test time, which puts a package mirror on the
+# critical path of every assertion — when the CDN was briefly unreachable the
+# suite failed with no output at all, because `set -e` turned the failed
+# install into a silent exit. It also has to be a *modern* dig:
+# `jessie-dnsutils` predates RFC 9460 and answers `ignoring invalid type HTTPS`.
+readonly DIG_IMAGE="${DIG_IMAGE:-docker.io/internetsystemsconsortium/bind9:9.20}"
 
 readonly BASE="http3-backend.${NS}.svc.cluster.local"
 readonly IMPLICIT="implicit-h3.${NS}.svc.cluster.local"
@@ -23,13 +29,30 @@ ok()   { printf '  \033[1;32mPASS\033[0m %s\n' "$*"; pass=$((pass + 1)); }
 bad()  { printf '  \033[1;31mFAIL\033[0m %s\n' "$*"; fail=$((fail + 1)); }
 
 # Runs dig inside the cluster, so queries traverse the real CoreDNS path.
+#
+# Deliberately run-then-read-logs rather than `--rm --attach`. The container
+# runs dig and exits immediately, and attach can connect after that has already
+# happened — which loses the output and shows up as a random assertion failing
+# with "no record returned". The previous image hid this by installing a package
+# first, which gave attach time to connect.
 dig_in_cluster() {
-    local name="$1" type="${2:-HTTPS}"
-    kubectl --context "${CTX}" -n "${NS}" run "dig-$RANDOM" \
-        --rm --attach --restart=Never --quiet \
-        --image="${DIG_IMAGE}" --command -- \
-        sh -c "apk add --quiet bind-tools >/dev/null 2>&1 && dig +noall +answer +authority -t ${type} ${name}" \
-        2>/dev/null
+    local name="$1" type="${2:-HTTPS}" pod="dig-${RANDOM}${RANDOM}"
+
+    kubectl --context "${CTX}" -n "${NS}" run "${pod}" \
+        --restart=Never --image="${DIG_IMAGE}" --command -- \
+        dig +noall +answer +authority +tries=2 +time=3 -t "${type}" "${name}" \
+        >/dev/null 2>&1 || true
+
+    # Either terminal phase is fine: dig exits non-zero when it cannot reach a
+    # server, and that is a result the caller should see rather than a hang.
+    kubectl --context "${CTX}" -n "${NS}" wait --for=jsonpath='{.status.phase}'=Succeeded \
+        "pod/${pod}" --timeout=90s >/dev/null 2>&1 \
+        || kubectl --context "${CTX}" -n "${NS}" wait --for=jsonpath='{.status.phase}'=Failed \
+            "pod/${pod}" --timeout=10s >/dev/null 2>&1 || true
+
+    kubectl --context "${CTX}" -n "${NS}" logs "${pod}" 2>/dev/null || true
+    kubectl --context "${CTX}" -n "${NS}" delete pod "${pod}" \
+        --wait=false --ignore-not-found >/dev/null 2>&1 || true
 }
 
 # Asserts that a dig result contains a pattern.

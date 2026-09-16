@@ -1,7 +1,8 @@
 //! The in-memory DNS record store.
 //!
-//! `ConfigMap` syncing is deliberately not used for DNS state: records must be visible to the
-//! data plane as soon as the API server delivers the event that produced them.
+//! `ConfigMap` syncing is deliberately not used for DNS state: records must be
+//! visible to the data plane as soon as the API server delivers the event that
+//! produced them.
 //! This module is that store — a lock-striped [`DashMap`] keyed by [`Fqdn`],
 //! plus an owner index that lets a Service retract exactly its own records.
 //!

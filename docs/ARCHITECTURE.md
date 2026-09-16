@@ -189,11 +189,54 @@ with query volume.
 **`dnsPolicy: Default`.** The controller's own DNS resolution must not depend on
 the DNS path it serves.
 
-## Known cost
+## The Service-name index
 
-`Reconciler::reconcile` scans all cached `EndpointSlice`s to find the ones
-belonging to one Service — linear in the number of watched slices. The
-comparison is two string equalities and the watch can be scoped to a namespace,
-so this is acceptable at the scale this controller targets. If a cluster ever
-makes it hot, the fix is a service-name index beside the reflector; it is not
-built speculatively.
+Finding the slices that belong to one Service used to mean scanning every
+cached `EndpointSlice` — on every watch event, for either resource. The events
+that trigger it arrive in bursts (a rollout, a scale-up), which is the worst
+time to be doing a linear pass.
+
+[`index.rs`](../crates/h3-discovery-controller/src/index.rs) maintains two maps:
+
+```text
+by_service: OwnerKey -> BTreeSet<slice name>     the lookup
+owner_of:   SliceKey -> OwnerKey                 the reverse
+```
+
+`reconcile` now does one hash lookup for the names and one cache lookup each,
+linear in the Service's own slices rather than in the cluster's. The `Arc`s go
+to `derive_records` untouched — it is generic over `Borrow<EndpointSlice>` — so
+nothing is deep-copied either.
+
+**Why the reverse map.** A slice can be *relabelled* onto a different Service.
+Without `owner_of` the update would file it under its new owner and silently
+leave it attached to the old one, so the old Service would keep publishing a pod
+record it no longer backs. `apply` returns both owners, and the caller
+reconciles each.
+
+**Why rebuild on relist.** Incremental maintenance cannot survive a watch
+restart, for the same reason `RecordStore` needs `retain_owners`: a slice
+deleted while the watch was disconnected produces no `Delete` event. `InitDone`
+rebuilds the index from the caches. That is `O(slices)` — the only linear pass
+left, and it now happens per relist rather than per event.
+
+**Skew is tolerated.** The index and the reflector caches are updated from the
+same event stream, so a name the index knows but the cache has dropped is
+momentary. `reconcile` skips it rather than treating it as an error.
+
+## Namespace scoping
+
+`--namespace` takes a list. Each entry gets its own watch stream and its own
+reflector cache: a reflector `Writer` is consumed by the stream it feeds, so N
+namespaces cannot share one store. `Caches<K>` wraps the resulting `Vec<Store>`
+and probes each on lookup — a hash miss per non-matching namespace, over a list
+the operator wrote by hand.
+
+Readiness waits for every cache. A replica that had listed two of three
+namespaces would answer NODATA for the third and look authoritative doing it.
+
+Scoping the watch is not the same as scoping permissions. The base install
+keeps its `ClusterRole`, so `--namespace` alone is a client-side filter over
+access the controller still has. `deploy/overlays/namespaced` replaces the
+cluster-wide RBAC with a `Role` per watched namespace, which is what makes the
+restriction real.

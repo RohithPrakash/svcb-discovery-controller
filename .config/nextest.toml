@@ -1,0 +1,22 @@
+# The end-to-end tests each start a controller and a fake API server on
+# ephemeral ports. A port is reserved by binding it, reading the number and
+# closing it, so there is a window before the real server binds — and nextest
+# runs every test in its own process, so no in-process registry can coordinate
+# them. Run them one at a time instead.
+#
+# They cost about 100ms each, so serialising ~15 of them adds a second or two,
+# and the unit tests keep running fully parallel.
+
+[test-groups.end-to-end]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = 'binary(end_to_end)'
+test-group = 'end-to-end'
+
+[[profile.ci.overrides]]
+filter = 'binary(end_to_end)'
+test-group = 'end-to-end'
+
+[profile.ci]
+fail-fast = false

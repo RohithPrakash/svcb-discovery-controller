@@ -6,9 +6,9 @@
 //! 2. the implicit port signature, mapped from `appProtocol` values by
 //!    [`AlpnProtocol::from_app_protocol`].
 //!
-//! Either way the result is normalised so that HTTP/3 sorts first,
-//! because a client reading the `alpn` SvcParam is expected to prefer the
-//! earliest protocol it supports.
+//! Either way the result is normalised so that HTTP/3 sorts first, because a
+//! client reading the `alpn` SvcParam is expected to prefer the earliest
+//! protocol it supports.
 
 use std::fmt;
 

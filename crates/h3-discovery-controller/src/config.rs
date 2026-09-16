@@ -39,9 +39,19 @@ pub struct Config {
     #[arg(long, env = "H3_ALPN_ANNOTATION", default_value = DEFAULT_ALPN_ANNOTATION)]
     pub alpn_annotation: String,
 
-    /// Restrict the watch to a single namespace. Watches all namespaces if unset.
-    #[arg(long, env = "H3_NAMESPACE")]
-    pub namespace: Option<String>,
+    /// Restrict the watch to these namespaces. Watches all namespaces if unset.
+    ///
+    /// Repeatable, and comma-separated so a single environment variable can
+    /// carry a list: `--namespace prod --namespace staging`, `--namespace
+    /// prod,staging` and `H3_NAMESPACE=prod,staging` are equivalent.
+    ///
+    /// Each namespace gets its own watch stream and its own reflector cache — a
+    /// reflector `Writer` cannot be shared between streams — so keep the list to
+    /// the namespaces that actually run HTTP/3 workloads. Restricting the watch
+    /// does *not* by itself restrict RBAC; see `deploy/overlays/namespaced` for
+    /// the Role-based install that matches.
+    #[arg(long = "namespace", env = "H3_NAMESPACE", value_delimiter = ',')]
+    pub namespaces: Vec<String>,
 
     /// TTL for `ClusterIP` Service records, in seconds.
     #[arg(long, env = "H3_TTL_CLUSTER_IP", default_value_t = 30)]
@@ -90,6 +100,25 @@ impl Config {
         }
     }
 
+    /// Returns the namespaces to watch, as the scopes the watch loop needs.
+    ///
+    /// An empty `--namespace` list means cluster-wide, which is one scope of
+    /// `None` rather than zero scopes — returning an empty vector here would
+    /// start no watchers at all and the controller would sit idle and ready.
+    #[must_use]
+    pub fn watch_scopes(&self) -> Vec<Option<String>> {
+        if self.namespaces.is_empty() {
+            return vec![None];
+        }
+
+        let mut scopes: Vec<String> = self.namespaces.clone();
+        // A repeated namespace would otherwise open a duplicate watch stream
+        // and double every event.
+        scopes.sort_unstable();
+        scopes.dedup();
+        scopes.into_iter().map(Some).collect()
+    }
+
     /// Returns the derivation context these settings describe.
     #[must_use]
     pub fn derive_context(&self) -> DeriveContext {
@@ -136,7 +165,7 @@ mod tests {
         assert_eq!(config.ttl_headless, 5);
         assert_eq!(config.grpc_addr.port(), 8053);
         assert_eq!(config.http_addr.port(), 8080);
-        assert_eq!(config.namespace, None);
+        assert!(config.namespaces.is_empty());
         assert_eq!(
             config.shadow_suffix, None,
             "the shipped Corefile uses the view plugin, which does not rewrite names"
@@ -202,7 +231,43 @@ mod tests {
         assert_eq!(config.grpc_addr.to_string(), "127.0.0.1:9053");
         assert_eq!(config.http_addr.to_string(), "127.0.0.1:9090");
         assert_eq!(config.shadow_suffix.as_deref(), Some("h3"));
-        assert_eq!(config.namespace.as_deref(), Some("prod"));
+        assert_eq!(config.namespaces, vec!["prod".to_owned()]);
+    }
+
+    #[test]
+    fn an_unset_namespace_list_watches_the_whole_cluster() {
+        let config = parse(&[]);
+        assert!(config.namespaces.is_empty());
+        assert_eq!(
+            config.watch_scopes(),
+            vec![None],
+            "one cluster-wide scope, not zero scopes — zero would start no \
+             watchers and the controller would sit idle and ready"
+        );
+    }
+
+    #[test]
+    fn namespaces_are_accepted_repeated_or_comma_separated() {
+        let repeated = parse(&["--namespace", "prod", "--namespace", "staging"]);
+        let delimited = parse(&["--namespace", "prod,staging"]);
+
+        assert_eq!(repeated.namespaces, delimited.namespaces);
+        assert_eq!(
+            delimited.watch_scopes(),
+            vec![Some("prod".to_owned()), Some("staging".to_owned())]
+        );
+    }
+
+    #[test]
+    fn scopes_are_deduplicated_and_ordered() {
+        let config = parse(&["--namespace", "staging,prod,staging"]);
+
+        assert_eq!(
+            config.watch_scopes(),
+            vec![Some("prod".to_owned()), Some("staging".to_owned())],
+            "a repeated namespace would otherwise open a duplicate watch \
+             stream and double every event"
+        );
     }
 
     #[test]
