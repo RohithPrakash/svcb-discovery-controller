@@ -37,7 +37,9 @@ readonly CSV="${CSV:-}"
 readonly LABEL="${LABEL:-run}"
 
 readonly IMAGE="${IMAGE:-registry.k8s.io/pause:3.10}"
-readonly DIG_IMAGE="${DIG_IMAGE:-docker.io/library/alpine:3.21}"
+# Ships `dig` already: installing `bind-tools` at test time puts a package
+# mirror on the critical path, and a modern dig is required for type 65.
+readonly DIG_IMAGE="${DIG_IMAGE:-docker.io/internetsystemsconsortium/bind9:9.20}"
 readonly WORK="$(mktemp -d)"
 
 log()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
@@ -374,8 +376,7 @@ query_loop() {
     local deadline="$1"
     kubectl --context "${CTX}" -n "${NS}" run querier \
         --restart=Never --quiet --image="${DIG_IMAGE}" --command -- \
-        sh -c "apk add --quiet bind-tools >/dev/null 2>&1
-               while [ \"\$(date +%s)\" -lt ${deadline} ]; do
+        sh -c "while [ \"\$(date +%s)\" -lt ${deadline} ]; do
                    dig -f /dev/stdin +tries=1 +time=2 +noall +answer <<'Q' >/dev/null 2>&1
 $(query_file)
 Q

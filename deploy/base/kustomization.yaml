@@ -13,7 +13,7 @@ labels:
     pairs:
       app.kubernetes.io/name: h3-discovery-controller
       app.kubernetes.io/part-of: h3-discovery
-      app.kubernetes.io/version: 0.1.1
+      app.kubernetes.io/version: 0.2.0
       app.kubernetes.io/managed-by: kustomize
 
 resources:
@@ -24,4 +24,4 @@ resources:
 
 images:
   - name: ghcr.io/rohithp/h3-discovery-controller
-    newTag: 0.1.1
+    newTag: 0.2.0

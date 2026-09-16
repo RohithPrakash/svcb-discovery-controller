@@ -9,6 +9,14 @@ a breaking change for an operator.
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-09-16
+
+Namespace scoping that is real rather than cosmetic, and a Service-name index
+that replaces a per-event scan of the whole slice cache.
+
+Existing deployments are unaffected: `--namespace prod` and `H3_NAMESPACE=prod`
+parse exactly as before, and the base install is unchanged.
+
 ### Added
 
 - **`--namespace` accepts a list.** Repeatable or comma-separated
@@ -29,27 +37,27 @@ a breaking change for an operator.
   the old scan got wrong: the previous owner is reported so it stops publishing
   a pod record it no longer backs. The index is rebuilt on relist, for the same
   reason the record store needs `retain_owners`.
+- **`scripts/load-test.sh` and `examples/dns_load.rs`** — a churn load test that
+  rolls and rescales a fleet of HTTP/3 `StatefulSet`s while querying the records
+  they produce. On a 2-node kind cluster: 40 Services under continuous rollout,
+  3,150 reconciles, 4.1M queries at 22.8k qps, 20.8µs mean resolution, nothing
+  above 5ms, 3–4 MiB resident, no restarts.
+- **`scripts/index-benchmark.sh`** — an A/B against the pre-index build that
+  isolates the cost of finding a Service's slices. CPU per 100 reconciles: the
+  scan goes 90 → 242 → 413 at 200/1000/3000 cached slices, the index
+  15 → 24 → 23. 18× cheaper at 3000 slices, and flat where the scan is linear.
+- **`scripts/load-sweep.sh`** and CSV output from the load test, with the raw
+  data for both experiments committed under `docs/`.
 
 ### Changed
 
-- `scripts/index-benchmark.sh` — an A/B against the pre-index build that
-  isolates the cost of finding a Service's slices. No query load (it saturates
-  a core and buries the reconcile path) and the cache inflated with synthetic
-  EndpointSlice objects rather than pods (a pod-backed fleet cannot reach
-  enough slices to tell a scan from a lookup). CPU per 100 reconciles: the scan
-  goes 90 → 242 → 413 at 200/1000/3000 cached slices, the index 15 → 24 → 23.
-  18× cheaper at 3000 slices, and flat where the scan is linear.
-- `scripts/load-sweep.sh` and CSV output from the load test, for charting.
-- `scripts/load-test.sh` and `examples/dns_load.rs` — a churn load test that
-  rolls and rescales a fleet of HTTP/3 `StatefulSet`s while querying the records
-  they produce. Measured on a 2-node kind cluster: 40 Services under continuous
-  rollout, 3,150 reconciles, 4.1M queries at 22.8k qps, 20.8µs mean resolution,
-  nothing above 5ms, 3–4 MiB resident, no restarts. See docs/LOAD-TESTING.md.
 - `derive_records` is generic over `Borrow<EndpointSlice>`, so the watch loop
   hands over the `Arc`s the reflector already holds instead of deep-copying
   every endpoint address on each reconcile. Existing callers are unaffected.
 - The test API server now filters namespaced watch endpoints by namespace, so a
   multi-namespace test can tell scoping from its absence.
+- Documentation no longer cites an external specification the repository does
+  not contain.
 
 ### Fixed
 
@@ -61,9 +69,31 @@ a breaking change for an operator.
   timeout. The `end_to_end` binary now runs single-threaded via
   `.config/nextest.toml`, and the tests detect a controller that exits during
   startup instead of waiting out the timeout.
+- `scripts/e2e.sh` installed `bind-tools` into Alpine at test time, putting a
+  package mirror on the critical path of every assertion — when the CDN was
+  briefly unreachable the whole suite exited silently, because `set -e` turned
+  the failed install into an early exit with no output. It now uses an image
+  that already ships a modern `dig`; `jessie-dnsutils` is not an option, as its
+  `dig` predates RFC 9460 and rejects type `HTTPS` outright.
+- `scripts/e2e.sh` read query output with `kubectl run --rm --attach`, which
+  races a container that runs `dig` and exits immediately: attach could connect
+  after the output was gone, so a random assertion would fail with "no record
+  returned". Installing a package had been masking it by giving attach time to
+  connect. Queries now run to completion and are read from the pod log.
+- Two measurement bugs in the benchmark tooling, both of which produced
+  plausible wrong numbers: a dropped `port-forward` read as an empty string that
+  the wait loop took for "not yet", and fetching each histogram bucket with its
+  own request meant a CSV row was not a snapshot — at 23k qps that made
+  per-interval latency come out negative.
 
 ### Security
 
+- **rustls updated to 0.23.45** for RUSTSEC-2026-0285: TLS 1.3 handshake
+  messages were accepted across encryption-level boundaries, so a peer could
+  send in plaintext messages that should have been encrypted. The handshake
+  transcript stays authenticated, so this is not a path to altering or
+  completing a handshake, but rustls is on the controller's API-server
+  connection and the fix was available. Caught by the release gate.
 - The example `StatefulSet` in `deploy/examples/` now carries the same hardened
   security context as the controller — non-root, read-only root filesystem, all
   capabilities dropped, `RuntimeDefault` seccomp. Trivy's misconfiguration
@@ -162,6 +192,7 @@ implemented except the optional validating admission webhook.
   retracts the Service's records and is logged and counted — but rejection is
   asynchronous rather than at admission.
 
-[Unreleased]: https://github.com/rohithp/h3-discovery-controller/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/rohithp/h3-discovery-controller/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/rohithp/h3-discovery-controller/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/rohithp/h3-discovery-controller/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/rohithp/h3-discovery-controller/releases/tag/v0.1.0

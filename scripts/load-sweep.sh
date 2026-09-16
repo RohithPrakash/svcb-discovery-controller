@@ -7,7 +7,7 @@
 # should be flat in fleet size once slices are indexed, and linear before.
 #
 #   scripts/load-sweep.sh
-#   SIZES="10 25 50" IMAGES="h3-controller:preindex ghcr.io/...:0.1.1" scripts/load-sweep.sh
+#   SIZES="10 25 50" IMAGES="h3-controller:preindex ghcr.io/...:0.2.0" scripts/load-sweep.sh
 set -euo pipefail
 
 readonly CLUSTER="${CLUSTER:-h3-discovery}"
@@ -20,7 +20,7 @@ readonly DURATION="${DURATION:-90}"
 readonly OUT="${OUT:-${ROOT}/sweep.csv}"
 
 # `label=image` pairs. The label is what lands in the CSV.
-readonly IMAGES="${IMAGES:-preindex=h3-controller:preindex indexed=ghcr.io/rohithp/h3-discovery-controller:0.1.1}"
+readonly IMAGES="${IMAGES:-preindex=h3-controller:preindex indexed=ghcr.io/rohithp/h3-discovery-controller:0.2.0}"
 
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 
