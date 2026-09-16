@@ -9,6 +9,27 @@ a breaking change for an operator.
 
 ## [Unreleased]
 
+### Added
+
+- **Container images are published to GHCR.** `ghcr.io/rohithprakash/h3-discovery-controller`
+  now receives the image CI builds, after every gate has passed — lint, tests,
+  docs, dependency audit, the Trivy scan, e2e on kind and manifest validation.
+  A version tag publishes the semver tags and moves `latest`; a merge to `main`
+  publishes `main` and an immutable `sha-<short>`. The manifests in
+  `deploy/base` have always referenced this image; until now nothing ever
+  pushed it, so a plain `kubectl apply -k deploy/base` could not pull.
+
+### Fixed
+
+- **CI names two actions that could not be resolved**, so the image scan and
+  the manifest validation had never run: `aquasecurity/trivy-action` tags its
+  releases with a leading `v`, and `yannh/kubeconform-action` does not exist.
+  kubeconform is now installed from its release archive, pinned by version and
+  sha256, and validates against the same API version the controller compiles
+  against. The namespaced overlay is validated too.
+- **Version tags triggered no CI at all** — the workflow listened on
+  `push.branches` with no `push.tags`.
+
 ## [0.2.0] — 2026-09-16
 
 Namespace scoping that is real rather than cosmetic, and a Service-name index
