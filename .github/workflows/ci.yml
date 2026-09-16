@@ -122,7 +122,11 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Scan the image
-        uses: aquasecurity/trivy-action@0.28.0
+        # The tags on this action carry a leading `v`, so `@0.28.0` does not
+        # resolve and the job dies during setup, before any step runs. The
+        # action caches Trivy's vulnerability database between the three
+        # invocations below, so the extra passes cost a scan, not a download.
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: h3-discovery-controller:ci
           format: sarif
@@ -135,7 +139,7 @@ jobs:
         with:
           sarif_file: trivy.sarif
       - name: Fail on HIGH or CRITICAL findings
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: h3-discovery-controller:ci
           format: table
@@ -143,7 +147,7 @@ jobs:
           severity: HIGH,CRITICAL
           ignore-unfixed: true
       - name: Generate a CycloneDX SBOM
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: h3-discovery-controller:ci
           format: cyclonedx
@@ -170,16 +174,38 @@ jobs:
   manifests:
     name: Manifest validation
     runs-on: ubuntu-latest
+    env:
+      # kubeconform is installed from its release archive rather than through
+      # an action: `yannh/kubeconform-action` does not exist, and a workflow
+      # that names a missing action fails at job setup before any step runs.
+      # Pinned by version *and* checksum, so a retagged release cannot silently
+      # change what CI executes.
+      KUBECONFORM_VERSION: v0.8.0
+      KUBECONFORM_SHA256: 9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883
+      # Matches the k8s-openapi feature in Cargo.toml and the kind node image,
+      # so the manifests are checked against the same API surface the
+      # controller is compiled against.
+      KUBERNETES_VERSION: 1.36.0
     steps:
       - uses: actions/checkout@v4
-      - name: Render the kustomization
-        run: kubectl kustomize deploy/base > /tmp/rendered.yaml
+      - name: Install kubeconform
+        run: |
+          curl -fsSL -o kubeconform.tar.gz \
+            "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
+          echo "${KUBECONFORM_SHA256}  kubeconform.tar.gz" | sha256sum --check --strict
+          mkdir -p "${RUNNER_TEMP}/bin"
+          tar -xzf kubeconform.tar.gz -C "${RUNNER_TEMP}/bin" kubeconform
+          rm kubeconform.tar.gz
+          echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
+      - name: Render the kustomizations
+        run: |
+          kubectl kustomize deploy/base > "${RUNNER_TEMP}/base.yaml"
+          kubectl kustomize deploy/overlays/namespaced > "${RUNNER_TEMP}/namespaced.yaml"
       - name: Validate every manifest against the API schema
-        uses: yannh/kubeconform-action@v1
-        with:
-          args: >-
-            -strict
-            -summary
-            /tmp/rendered.yaml
-            deploy/coredns
+        run: |
+          kubeconform -strict -summary \
+            -kubernetes-version "${KUBERNETES_VERSION}" \
+            "${RUNNER_TEMP}/base.yaml" \
+            "${RUNNER_TEMP}/namespaced.yaml" \
+            deploy/coredns \
             deploy/examples
