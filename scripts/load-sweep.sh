@@ -20,7 +20,7 @@ readonly DURATION="${DURATION:-90}"
 readonly OUT="${OUT:-${ROOT}/sweep.csv}"
 
 # `label=image` pairs. The label is what lands in the CSV.
-readonly IMAGES="${IMAGES:-preindex=h3-controller:preindex indexed=ghcr.io/rohithp/h3-discovery-controller:0.2.0}"
+readonly IMAGES="${IMAGES:-preindex=h3-controller:preindex indexed=ghcr.io/rohithprakash/h3-discovery-controller:0.2.0}"
 
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 

@@ -52,7 +52,7 @@ spec:
               app.kubernetes.io/name: h3-discovery-controller
       containers:
         - name: controller
-          image: ghcr.io/rohithp/h3-discovery-controller:0.2.0
+          image: ghcr.io/rohithprakash/h3-discovery-controller:0.2.0
           imagePullPolicy: IfNotPresent
           args:
             - --cluster-domain=cluster.local
