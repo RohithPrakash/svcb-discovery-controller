@@ -51,7 +51,7 @@ FROM gcr.io/distroless/static-debian12:nonroot
 LABEL org.opencontainers.image.title="h3-discovery-controller" \
       org.opencontainers.image.description="Kubernetes controller generating DNS HTTPS (RFC 9460) records for HTTP/3 Services" \
       org.opencontainers.image.licenses="Apache-2.0" \
-      org.opencontainers.image.source="https://github.com/rohithp/h3-discovery-controller"
+      org.opencontainers.image.source="https://github.com/RohithPrakash/h3-discovery-controller"
 
 COPY --from=builder /h3-discovery-controller /usr/local/bin/h3-discovery-controller
 
