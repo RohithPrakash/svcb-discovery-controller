@@ -7,7 +7,7 @@
 # its CoreDNS integration are fully exercised here. See docs/CILIUM.md.
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
-name: h3-discovery
+name: svcb-discovery
 nodes:
   - role: control-plane
   - role: worker

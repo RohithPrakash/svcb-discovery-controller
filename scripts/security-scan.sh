@@ -11,7 +11,7 @@
 set -euo pipefail
 
 readonly ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-readonly IMAGE="${IMAGE:-ghcr.io/rohithprakash/h3-discovery-controller:0.2.0}"
+readonly IMAGE="${IMAGE:-ghcr.io/rohithprakash/svcb-discovery-controller:0.2.0}"
 readonly TRIVY_IMAGE="${TRIVY_IMAGE:-docker.io/aquasec/trivy:latest}"
 readonly SEVERITY="${SEVERITY:-HIGH,CRITICAL}"
 readonly MODE="${1:-all}"

@@ -11,6 +11,26 @@ a breaking change for an operator.
 
 ### Added
 
+- **The rest of RFC 9460.** `SVCB` (type 64) records alongside `HTTPS`, written
+  in zone-file presentation format in two new annotations, `dns.k8s.io/https`
+  and `dns.k8s.io/svcb` (keys configurable with `--https-annotation` and
+  `--svcb-annotation`). AliasMode and ServiceMode, several records per name,
+  attrleaf owner names such as `_853._dns.<svc>`, and every registered
+  parameter — `mandatory`, `alpn`, `no-default-alpn`, `port`, `ipv4hint`,
+  `ech`, `ipv6hint`, `dohpath` (RFC 9461), `ohttp` (RFC 9540) — plus generic
+  `keyNNNNN`. The RFC's validation rules are enforced and an error names the
+  offending line.
+- **Address hints and additional records.** ServiceMode records that target a
+  Service or pod get `ipv4hint`/`ipv6hint` from its ClusterIPs or endpoint
+  addresses unless they set hints themselves, and the addresses are returned
+  as `A`/`AAAA` in the additional section.
+- **Graceful shutdown.** On `SIGTERM`, readiness fails at once and the servers
+  keep answering for `--drain-delay` (default 5s) before stopping gracefully,
+  so a rollout no longer cuts off in-flight queries.
+- **Metrics for alerting:** `h3_service_config_invalid{namespace,name}` names
+  each Service whose records are withdrawn for an invalid configuration, and
+  `h3_last_watch_event_timestamp_seconds` shows when the records stopped
+  tracking the API server. The latency histogram gains microsecond buckets.
 - **Container images are published to GHCR.** `ghcr.io/rohithprakash/h3-discovery-controller`
   now receives the image CI builds, after every gate has passed — lint, tests,
   docs, dependency audit, the Trivy scan, e2e on kind and manifest validation.
@@ -19,7 +39,79 @@ a breaking change for an operator.
   `deploy/base` have always referenced this image; until now nothing ever
   pushed it, so a plain `kubectl apply -k deploy/base` could not pull.
 
+### Changed
+
+- **Renamed to `svcb-discovery-controller`**, since it now serves every RFC 9460
+  record, not only HTTP/3. **Breaking:** the crate, binary, image
+  (`ghcr.io/rohithprakash/svcb-discovery-controller`), Kubernetes object names,
+  environment variables (`H3_*` → `SVCB_*`) and metrics (`h3_*` → `svcb_*`) all
+  change. Update dashboards, alerts and any env-based configuration.
+
+- **An annotation holds at most 64 records.** Annotation text comes from
+  anyone who can edit a Service, and every Service shares one reconcile loop;
+  without a bound, one namespace could stall record publishing for all.
+- **A `dns.k8s.io/https` annotation that only adds attrleaf names**
+  (`_8443._https …`) now keeps the generated record at the Service name instead
+  of silently replacing it with nothing.
+- `h3_watch_restarts_total` and `h3_watch_errors_total` are exported as
+  counters, not gauges.
+- **The generated `HTTPS` record carries address hints** for Services that have
+  addresses: `1 . alpn="h3,h2"` becomes `1 . alpn="h3,h2" ipv4hint=…`.
+- **Each HTTP/3 port advertises its own protocols.** A Service with `h3`+`h2`
+  on 443 and only `h3` on 8443 now gets `alpn="h3,h2"` and `alpn="h3"
+  port=8443`, rather than one list combined across every port.
+- The shipped Corefiles route `SVCB` queries to the controller as well as
+  `HTTPS`. **Re-apply `deploy/coredns/corefile-view.yaml`** to serve `SVCB`.
+- gRPC connections are recycled every five minutes, so CoreDNS spreads over
+  every replica instead of staying pinned to the first one it reached.
+- The reflector caches drop `managedFields` and unread annotations, cutting
+  memory on clusters with many Services.
+
+### Security
+
+- **Dependencies updated past 15 advisories**, among them `hickory-proto`
+  memory amplification from record counts in the header of an incoming query
+  (the controller parses queries from every cluster client). The minimum
+  `hickory-proto` is now 0.26.2.
+
 ### Fixed
+
+- **On headless Services, `h2` could be advertised on the HTTP/3 port** when the
+  TCP and UDP target ports differ. Only protocols served on the same pod port
+  are listed together now.
+- **Readiness could come back during shutdown** if the signal arrived while the
+  initial sync was running. Draining is now a sticky state.
+- **Headless Services advertised the Service port, not the target port.**
+  Clients of a headless Service connect straight to the pods, with no
+  kube-proxy to translate, so a `port: 443`/`targetPort: 8443` Service sent
+  them to a port nothing listens on. The record now carries the port the
+  EndpointSlice resolves, named target ports included.
+- **An annotation value too large to encode failed every query for its name**
+  instead of being rejected. It is now a configuration error, retracted and
+  counted like any other.
+- **Re-applying unchanged records took a write lock per record**, contending
+  with queries on every resync and EndpointSlice event; unchanged records are
+  now skipped. Startup also resynced once per watch stream instead of once.
+- **A long resync could delay DNS answers and probes**, since the watch loop
+  and both servers shared one task. They now run separately, and a panic in
+  any of them exits the process instead of leaving it half-running.
+- **A single watch error killed the controller, on every replica at once.** The
+  watchers had no backoff and the reconcile loop returned the first stream
+  error, so an API server restart or a `410 Gone` ended the process on both
+  replicas together and CoreDNS returned SERVFAIL until they relisted. Errors
+  are now retried with backoff and counted in the new `h3_watch_errors_total`,
+  and the last known records keep being served meanwhile.
+- **Readiness could be reported before any record was published**, routing
+  CoreDNS to a replica that answered NODATA for everything. It is now set after
+  the initial resync rather than when the reflector caches fill.
+- **gRPC connections ran with Nagle's algorithm on**, stalling responses on
+  CoreDNS's shared HTTP/2 connection by about 40 ms at the tail.
+  `serve_with_incoming` bypassed tonic's TCP_NODELAY default; it is now set.
+
+- **HTTP/3 on a port other than 443 was advertised on 443.** The generated
+  `HTTPS` record never carried `port`, and an `HTTPS` record without one tells
+  clients to use 443 (RFC 9460 §9.1). It now carries `port=<n>`, and a Service
+  with several HTTP/3 ports gets one record per port.
 
 - **CI names two actions that could not be resolved**, so the image scan and
   the manifest validation had never run: `aquasecurity/trivy-action` tags its
@@ -213,7 +305,7 @@ implemented except the optional validating admission webhook.
   retracts the Service's records and is logged and counted — but rejection is
   asynchronous rather than at admission.
 
-[Unreleased]: https://github.com/RohithPrakash/h3-discovery-controller/compare/v0.2.0...HEAD
-[0.2.0]: https://github.com/RohithPrakash/h3-discovery-controller/compare/v0.1.1...v0.2.0
-[0.1.1]: https://github.com/RohithPrakash/h3-discovery-controller/compare/v0.1.0...v0.1.1
-[0.1.0]: https://github.com/RohithPrakash/h3-discovery-controller/releases/tag/v0.1.0
+[Unreleased]: https://github.com/RohithPrakash/svcb-discovery-controller/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/RohithPrakash/svcb-discovery-controller/compare/v0.1.1...v0.2.0
+[0.1.1]: https://github.com/RohithPrakash/svcb-discovery-controller/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/RohithPrakash/svcb-discovery-controller/releases/tag/v0.1.0

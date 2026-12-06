@@ -9,7 +9,7 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: h3-discovery-controller
+  name: svcb-discovery-controller
   namespace: prod
 rules:
   - apiGroups: [""]
@@ -22,21 +22,21 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: h3-discovery-controller
+  name: svcb-discovery-controller
   namespace: prod
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: h3-discovery-controller
+  name: svcb-discovery-controller
 subjects:
   - kind: ServiceAccount
-    name: h3-discovery-controller
+    name: svcb-discovery-controller
     namespace: kube-system
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: h3-discovery-controller
+  name: svcb-discovery-controller
   namespace: staging
 rules:
   - apiGroups: [""]
@@ -49,13 +49,13 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: h3-discovery-controller
+  name: svcb-discovery-controller
   namespace: staging
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: h3-discovery-controller
+  name: svcb-discovery-controller
 subjects:
   - kind: ServiceAccount
-    name: h3-discovery-controller
+    name: svcb-discovery-controller
     namespace: kube-system

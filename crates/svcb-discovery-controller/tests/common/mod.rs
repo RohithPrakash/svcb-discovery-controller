@@ -27,7 +27,7 @@ use tokio::sync::{broadcast, mpsc};
 /// A watch event in the shape the API server sends it.
 #[derive(Debug, Clone)]
 pub struct WatchEvent {
-    /// `ADDED`, `MODIFIED` or `DELETED`.
+    /// `ADDED`, `MODIFIED`, `DELETED` or `ERROR`.
     kind: &'static str,
     /// The serialised object.
     object: serde_json::Value,
@@ -62,6 +62,22 @@ impl WatchEvent {
     /// A `DELETED` event for an `EndpointSlice`.
     pub fn slice_deleted(slice: &EndpointSlice) -> Self {
         Self::of_slice("DELETED", slice)
+    }
+
+    /// An `ERROR` event carrying `410 Gone`, as the API server sends when a
+    /// watch's resourceVersion has been compacted away. The watcher must relist.
+    pub fn gone() -> Self {
+        Self {
+            kind: "ERROR",
+            object: serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "Status",
+                "status": "Failure",
+                "message": "too old resource version",
+                "reason": "Expired",
+                "code": 410,
+            }),
+        }
     }
 
     /// Serialises a Service into an event of `kind`.

@@ -15,7 +15,7 @@
 #   KEEP=1 scripts/load-test.sh          # leave the fleet up afterwards
 set -euo pipefail
 
-readonly CLUSTER="${CLUSTER:-h3-discovery}"
+readonly CLUSTER="${CLUSTER:-svcb-discovery}"
 readonly CTX="kind-${CLUSTER}"
 readonly NS="${NS:-loadtest}"
 
@@ -191,7 +191,7 @@ metric_each() {
 # Total container restarts across the controller replicas.
 controller_restarts() {
     kubectl --context "${CTX}" -n kube-system get pods \
-        -l app.kubernetes.io/name=h3-discovery-controller \
+        -l app.kubernetes.io/name=svcb-discovery-controller \
         -o jsonpath='{range .items[*]}{.status.containerStatuses[*].restartCount}{"\n"}{end}' \
         2>/dev/null | awk '{ total += $1 } END { print total + 0 }'
 }
@@ -213,7 +213,7 @@ try:
 except (ValueError, OSError):
     sys.exit()
 for pod in summary.get("pods", []):
-    if pod.get("podRef", {}).get("name", "").startswith("h3-discovery-controller"):
+    if pod.get("podRef", {}).get("name", "").startswith("svcb-discovery-controller"):
         mib = (pod.get("memory", {}).get("workingSetBytes") or 0) / 1048576
         milli = (pod.get("cpu", {}).get("usageNanoCores") or 0) / 1e6
         print(f"{mib:.1f}:{milli:.0f}", end=" ")
@@ -236,7 +236,7 @@ controller_memory() {
 # port-forward to one of those never answers.
 serving_pods() {
     kubectl --context "${CTX}" -n kube-system get pods \
-        -l app.kubernetes.io/name=h3-discovery-controller -o json 2>/dev/null \
+        -l app.kubernetes.io/name=svcb-discovery-controller -o json 2>/dev/null \
         | python3 -c '
 import json, sys
 try:
@@ -315,26 +315,26 @@ csv_row() {
     snapshot
 
     printf '%s,%s,%s,%s,' "${LABEL}" "${SERVICES}" "${REPLICAS}" "${elapsed}"     >> "${CSV}"
-    printf '%s,%s,%s,' "$(snap h3_records)" \
-        "$(snap 'h3_reconcile_total{result="ok"}')" \
-        "$(snap 'h3_reconcile_total{result="invalid"}')"                          >> "${CSV}"
-    printf '%s,%s,%s,' "$(snap 'h3_watch_events_total{resource="service"}')" \
-        "$(snap 'h3_watch_events_total{resource="endpointslice"}')" \
-        "$(snap h3_watch_restarts_total)"                                         >> "${CSV}"
-    printf '%s,%s,%s,%s,' "$(snap 'h3_dns_queries_total{outcome="answered"}')" \
-        "$(snap 'h3_dns_queries_total{outcome="nodata"}')" \
-        "$(snap 'h3_dns_queries_total{outcome="refused"}')" \
-        "$(snap 'h3_dns_queries_total{outcome="formerr"}')"                       >> "${CSV}"
+    printf '%s,%s,%s,' "$(snap svcb_records)" \
+        "$(snap 'svcb_reconcile_total{result="ok"}')" \
+        "$(snap 'svcb_reconcile_total{result="invalid"}')"                          >> "${CSV}"
+    printf '%s,%s,%s,' "$(snap 'svcb_watch_events_total{resource="service"}')" \
+        "$(snap 'svcb_watch_events_total{resource="endpointslice"}')" \
+        "$(snap svcb_watch_restarts_total)"                                         >> "${CSV}"
+    printf '%s,%s,%s,%s,' "$(snap 'svcb_dns_queries_total{outcome="answered"}')" \
+        "$(snap 'svcb_dns_queries_total{outcome="nodata"}')" \
+        "$(snap 'svcb_dns_queries_total{outcome="refused"}')" \
+        "$(snap 'svcb_dns_queries_total{outcome="formerr"}')"                       >> "${CSV}"
     printf '%s,%s,%s,%s,%s,%s,%s,%s,' \
-        "$(snap 'h3_dns_query_duration_seconds_bucket{le="0.0001"}')" \
-        "$(snap 'h3_dns_query_duration_seconds_bucket{le="0.00025"}')" \
-        "$(snap 'h3_dns_query_duration_seconds_bucket{le="0.0005"}')" \
-        "$(snap 'h3_dns_query_duration_seconds_bucket{le="0.001"}')" \
-        "$(snap 'h3_dns_query_duration_seconds_bucket{le="0.0025"}')" \
-        "$(snap 'h3_dns_query_duration_seconds_bucket{le="0.005"}')" \
-        "$(snap 'h3_dns_query_duration_seconds_bucket{le="0.01"}')" \
-        "$(snap 'h3_dns_query_duration_seconds_bucket{le="+Inf"}')"               >> "${CSV}"
-    printf '%s,%s,%s\n' "$(snap h3_dns_query_duration_seconds_sum)" \
+        "$(snap 'svcb_dns_query_duration_seconds_bucket{le="0.0001"}')" \
+        "$(snap 'svcb_dns_query_duration_seconds_bucket{le="0.00025"}')" \
+        "$(snap 'svcb_dns_query_duration_seconds_bucket{le="0.0005"}')" \
+        "$(snap 'svcb_dns_query_duration_seconds_bucket{le="0.001"}')" \
+        "$(snap 'svcb_dns_query_duration_seconds_bucket{le="0.0025"}')" \
+        "$(snap 'svcb_dns_query_duration_seconds_bucket{le="0.005"}')" \
+        "$(snap 'svcb_dns_query_duration_seconds_bucket{le="0.01"}')" \
+        "$(snap 'svcb_dns_query_duration_seconds_bucket{le="+Inf"}')"               >> "${CSV}"
+    printf '%s,%s,%s\n' "$(snap svcb_dns_query_duration_seconds_sum)" \
         "${mem}" "${cpu}"                                                         >> "${CSV}"
 }
 
@@ -396,8 +396,8 @@ query_file() {
 
 log "attaching to controller metrics"
 start_port_forwards
-readonly PRE_EXISTING="$(metric_each h3_records | cut -d/ -f1)"
-readonly BASELINE_WATCH_RESTARTS="$(metric h3_watch_restarts_total)"
+readonly PRE_EXISTING="$(metric_each svcb_records | cut -d/ -f1)"
+readonly BASELINE_WATCH_RESTARTS="$(metric svcb_watch_restarts_total)"
 baseline_memory="$(controller_memory)"
 log "cluster already publishes ${PRE_EXISTING} records"
 
@@ -415,20 +415,20 @@ done
 readonly EXPECTED=$((PRE_EXISTING + SERVICES * (1 + REPLICAS)))
 log "waiting for ${EXPECTED} records to converge"
 for _ in $(seq 1 60); do
-    published="$(metric_each h3_records | cut -d/ -f1)"
+    published="$(metric_each svcb_records | cut -d/ -f1)"
     [ "${published:-0}" -ge "${EXPECTED}" ] && break
     sleep 2
 done
 
-baseline_answered="$(metric 'h3_dns_queries_total{outcome="answered"}')"
-baseline_reconciles="$(metric 'h3_reconcile_total{result="ok"}')"
+baseline_answered="$(metric 'svcb_dns_queries_total{outcome="answered"}')"
+baseline_reconciles="$(metric 'svcb_reconcile_total{result="ok"}')"
 baseline_restarts="$(controller_restarts)"
 
-log "baseline: records=$(metric_each h3_records) reconciles=${baseline_reconciles}"
+log "baseline: records=$(metric_each svcb_records) reconciles=${baseline_reconciles}"
 
 # The gRPC data plane, reachable directly so the load bypasses CoreDNS's cache.
 GRPC_POD="$(kubectl --context "${CTX}" -n kube-system get pods \
-    -l app.kubernetes.io/name=h3-discovery-controller \
+    -l app.kubernetes.io/name=svcb-discovery-controller \
     -o jsonpath='{.items[0].metadata.name}')"
 kubectl --context "${CTX}" -n kube-system port-forward "pod/${GRPC_POD}" \
     18053:8053 >/dev/null 2>&1 &
@@ -463,12 +463,12 @@ while [ "$(date +%s)" -lt "${deadline}" ]; do
     csv_row "$((DURATION - (deadline - now)))"
     printf '  %7s  %-13s  %-11s  %9s  %9s  %8s  %7s\n' \
         "$((DURATION - (deadline - now)))s" \
-        "$(metric_each h3_records)" \
-        "$(metric_each h3_ready)" \
-        "$(( $(metric 'h3_reconcile_total{result="ok"}') - baseline_reconciles ))" \
-        "$(metric 'h3_reconcile_total{result="invalid"}')" \
-        "$(( $(metric 'h3_dns_queries_total{outcome="answered"}') - baseline_answered ))" \
-        "$(( $(metric h3_watch_restarts_total) - BASELINE_WATCH_RESTARTS ))"
+        "$(metric_each svcb_records)" \
+        "$(metric_each svcb_ready)" \
+        "$(( $(metric 'svcb_reconcile_total{result="ok"}') - baseline_reconciles ))" \
+        "$(metric 'svcb_reconcile_total{result="invalid"}')" \
+        "$(( $(metric 'svcb_dns_queries_total{outcome="answered"}') - baseline_answered ))" \
+        "$(( $(metric svcb_watch_restarts_total) - BASELINE_WATCH_RESTARTS ))"
 done
 
 log "churn stopped; waiting for the fleet to quiesce"
@@ -485,7 +485,7 @@ csv_row "$((DURATION + 30))"
 printf '\n'
 log "results"
 
-final_each="$(metric_each h3_records)"
+final_each="$(metric_each svcb_records)"
 first="$(cut -d/ -f1 <<<"${final_each}")"
 second="$(cut -d/ -f2 <<<"${final_each}")"
 
@@ -501,7 +501,7 @@ else
     bad "converged on ${first} records, expected at least ${EXPECTED}"
 fi
 
-invalid="$(metric 'h3_reconcile_total{result="invalid"}')"
+invalid="$(metric 'svcb_reconcile_total{result="invalid"}')"
 if [ "${invalid}" -eq 0 ]; then
     ok "no reconcile rejected a Service as misconfigured"
 else
@@ -523,20 +523,20 @@ fi
 # miss it — and asserting it would make the test fail on noise rather than on
 # regressions. What matters is that the bulk sits far inside the budget and the
 # tail stays bounded.
-total_q="$(metric 'h3_dns_query_duration_seconds_bucket{le="+Inf"}')"
+total_q="$(metric 'svcb_dns_query_duration_seconds_bucket{le="+Inf"}')"
 if [ "${total_q}" -gt 0 ]; then
     printf '\n  resolution latency, controller-side (%s samples)\n' "${total_q}"
     for bound in 0.0001 0.00025 0.0005 0.001 0.0025 0.005 0.01; do
-        count="$(metric "h3_dns_query_duration_seconds_bucket{le=\"${bound}\"}")"
+        count="$(metric "svcb_dns_query_duration_seconds_bucket{le=\"${bound}\"}")"
         printf '    <= %-8s %12s  %7.4f%%\n' "${bound}s" "${count}" \
             "$(awk -v a="${count}" -v b="${total_q}" 'BEGIN { print 100 * a / b }')"
     done
 
-    sum="$(metric h3_dns_query_duration_seconds_sum)"
+    sum="$(metric svcb_dns_query_duration_seconds_sum)"
     printf '    mean       %12s\n\n' \
         "$(awk -v s="${sum}" -v n="${total_q}" 'BEGIN { printf "%.1fus", 1e6 * s / n }')"
 
-    under_1ms="$(metric 'h3_dns_query_duration_seconds_bucket{le="0.001"}')"
+    under_1ms="$(metric 'svcb_dns_query_duration_seconds_bucket{le="0.001"}')"
     pct="$(awk -v a="${under_1ms}" -v b="${total_q}" 'BEGIN { printf "%.4f", 100 * a / b }')"
     if awk -v p="${pct}" 'BEGIN { exit !(p >= 99.9) }'; then
         ok "${pct}% of resolutions were under 1ms (SLO: 99.9%)"
@@ -546,7 +546,7 @@ if [ "${total_q}" -gt 0 ]; then
 
     # A bounded tail is the other half of the claim: no query may take longer
     # than the top bucket, which would mean something blocked the hot path.
-    over_10ms=$((total_q - $(metric 'h3_dns_query_duration_seconds_bucket{le="0.01"}')))
+    over_10ms=$((total_q - $(metric 'svcb_dns_query_duration_seconds_bucket{le="0.01"}')))
     if [ "${over_10ms}" -eq 0 ]; then
         ok "no resolution exceeded 10ms"
     else
@@ -564,11 +564,11 @@ elif [ -s "${WORK}/grpc.err" ]; then
     sed 's/^/  /' "${WORK}/grpc.err" | head -5
 fi
 
-printf '\n  reconciles:      %s\n' "$(( $(metric 'h3_reconcile_total{result="ok"}') - baseline_reconciles ))"
-printf '  queries served:  %s\n' "$(( $(metric 'h3_dns_queries_total{outcome="answered"}') - baseline_answered ))"
+printf '\n  reconciles:      %s\n' "$(( $(metric 'svcb_reconcile_total{result="ok"}') - baseline_reconciles ))"
+printf '  queries served:  %s\n' "$(( $(metric 'svcb_dns_queries_total{outcome="answered"}') - baseline_answered ))"
 printf '  churn waves:     %s\n' "$(cat "${WORK}/waves" 2>/dev/null || echo '?')"
 printf '  watch restarts:  %s during the run\n' \
-    "$(( $(metric h3_watch_restarts_total) - BASELINE_WATCH_RESTARTS ))"
+    "$(( $(metric svcb_watch_restarts_total) - BASELINE_WATCH_RESTARTS ))"
 printf '  memory:          %s (baseline %s)\n' "$(controller_memory)" "${baseline_memory}"
 
 printf '\n'

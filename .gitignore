@@ -19,3 +19,6 @@
 .vscode/
 *.swp
 .DS_Store
+
+# Cheap Agent runtime state.
+/.cheapag/

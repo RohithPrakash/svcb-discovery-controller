@@ -6,7 +6,7 @@
 # nothing here talks to the controller directly. Run `scripts/kind-up.sh` first.
 set -euo pipefail
 
-readonly CLUSTER="${CLUSTER:-h3-discovery}"
+readonly CLUSTER="${CLUSTER:-svcb-discovery}"
 readonly CTX="kind-${CLUSTER}"
 readonly NS=prod
 # An image that already ships `dig`. The previous default installed
@@ -20,6 +20,7 @@ readonly DIG_IMAGE="${DIG_IMAGE:-docker.io/internetsystemsconsortium/bind9:9.20}
 readonly BASE="http3-backend.${NS}.svc.cluster.local"
 readonly IMPLICIT="implicit-h3.${NS}.svc.cluster.local"
 readonly PLAIN="plain-http.${NS}.svc.cluster.local"
+readonly DEMO="rfc9460-demo.${NS}.svc.cluster.local"
 
 pass=0
 fail=0
@@ -87,7 +88,7 @@ expect_absent() {
 # decrements the TTL as it ages, so a 30s record legitimately appears as 26.
 # What must hold is that it never *exceeds* the configured value. The exact
 # values are asserted at the source, over gRPC, by the Rust suite in
-# crates/h3-discovery-controller/tests/end_to_end.rs.
+# crates/svcb-discovery-controller/tests/end_to_end.rs.
 expect_ttl_at_most() {
     local description="$1" name="$2" max="$3"
     local ttl
@@ -144,6 +145,16 @@ log "implicit port signature, no annotation"
 expect_contains "ClusterIP Service matched by port signature resolves" \
     "${IMPLICIT}" HTTPS 'IN[[:space:]]+HTTPS[[:space:]]+1 \. alpn="h3,h2"'
 expect_ttl_at_most "ClusterIP record uses the long TTL" "${IMPLICIT}" 30
+
+log "general RFC 9460 records from annotations"
+expect_contains "HTTPS annotation publishes a non-default port with an address hint" \
+    "${DEMO}" HTTPS 'IN[[:space:]]+HTTPS[[:space:]]+1 \. alpn="h3,h2" port=8443 ipv4hint='
+expect_contains "HTTPS annotation publishes the fallback ServiceMode record" \
+    "${DEMO}" HTTPS "IN[[:space:]]+HTTPS[[:space:]]+2 ${BASE}\\. alpn=\"h2\""
+expect_contains "SVCB annotation publishes at the attrleaf owner name" \
+    "_853._dns.${DEMO}" SVCB "IN[[:space:]]+SVCB[[:space:]]+1 ${DEMO}\\. alpn=\"dot\" port=853"
+expect_absent "the Service name itself has no SVCB record" \
+    "${DEMO}" SVCB 'IN[[:space:]]+SVCB'
 
 log "per-pod records for StatefulSet endpoints"
 for pod in web-0 web-1; do

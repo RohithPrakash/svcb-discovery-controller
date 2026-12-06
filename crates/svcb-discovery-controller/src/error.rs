@@ -82,6 +82,28 @@ pub enum ConfigError {
         /// The first character that failed validation.
         character: char,
     },
+
+    /// One line of an `SVCB`/`HTTPS` annotation is not a valid record.
+    #[error("invalid {record_type} record on line {line}: {reason}")]
+    InvalidServiceBinding {
+        /// `SVCB` or `HTTPS`.
+        record_type: &'static str,
+        /// One-based line number within the annotation.
+        line: usize,
+        /// What is wrong, citing the RFC rule where there is one.
+        reason: String,
+    },
+
+    /// The records at one owner name break an RRset-wide rule.
+    #[error("invalid {record_type} records at {owner}: {reason}")]
+    InvalidServiceBindingSet {
+        /// `SVCB` or `HTTPS`.
+        record_type: &'static str,
+        /// The owner name of the offending RRset.
+        owner: String,
+        /// What is wrong, citing the RFC rule where there is one.
+        reason: String,
+    },
 }
 
 /// A fatal error that ends the process.
@@ -90,10 +112,6 @@ pub enum Error {
     /// The Kubernetes client could not be constructed or lost its connection.
     #[error("kubernetes client error")]
     Kube(#[from] kube::Error),
-
-    /// A watch stream terminated with an unrecoverable error.
-    #[error("kubernetes watch failed")]
-    Watch(#[from] kube::runtime::watcher::Error),
 
     /// A listening socket could not be bound.
     #[error("failed to bind {purpose} listener on {address}")]
@@ -118,6 +136,10 @@ pub enum Error {
     /// The HTTP observability server terminated unexpectedly.
     #[error("HTTP server error")]
     Http(#[source] std::io::Error),
+
+    /// A controller task panicked.
+    #[error("a controller task stopped unexpectedly")]
+    Task(#[source] tokio::task::JoinError),
 
     /// The tracing subscriber could not be installed.
     #[error("failed to install tracing subscriber: {0}")]

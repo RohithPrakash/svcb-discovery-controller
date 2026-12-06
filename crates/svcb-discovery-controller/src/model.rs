@@ -1,9 +1,15 @@
 //! The data the controller publishes, and the identity of what owns it.
 
+use std::collections::BTreeMap;
 use std::fmt;
+use std::net::IpAddr;
 
+#[cfg(test)]
 use crate::alpn::AlpnList;
 use crate::fqdn::Fqdn;
+use crate::svcb::{BindingType, ServiceBinding};
+#[cfg(test)]
+use crate::svcb::{KEY_ALPN, SvcParam};
 
 /// Identifies the Service a set of records was derived from.
 ///
@@ -122,38 +128,106 @@ impl Default for TtlPolicy {
     }
 }
 
-/// One published `HTTPS` (RFC 9460 type 65) record.
+/// Everything published at one owner name: its `HTTPS` (type 65) and `SVCB`
+/// (type 64) RRsets, and the addresses that go in the additional section.
 ///
-/// Always emitted in ServiceMode with priority 1 and a `.` target, i.e.
-/// `<name> <ttl> IN HTTPS 1 . alpn="…"`. A `.` target means "the owner name",
-/// which is what we want: the HTTP/3 endpoint is reached at the same name and
-/// port that the `A`/`AAAA` and `SRV` records already describe.
+/// The RRsets come either from the operator's `dns.k8s.io/https` and
+/// `dns.k8s.io/svcb` annotations or, for the HTTP/3 triggers, from a generated
+/// ServiceMode record `1 . alpn="…"` — see [`crate::derive`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct H3Record {
-    /// The advertised protocols, HTTP/3 first.
-    pub alpn: AlpnList,
-    /// The record's TTL in seconds.
+pub struct SvcRecord {
+    /// The `HTTPS` RRset. Empty if none is published at this name.
+    pub https: Vec<ServiceBinding>,
+    /// The `SVCB` RRset. Empty if none is published at this name.
+    pub svcb: Vec<ServiceBinding>,
+    /// `A`/`AAAA` data for in-cluster targets of the ServiceMode records, for
+    /// the additional section (RFC 9460 §4.2).
+    pub additional: Vec<(Fqdn, IpAddr)>,
+    /// The TTL of every record at this name, in seconds.
     pub ttl: u32,
     /// Which flavour of record this is.
     pub kind: RecordKind,
 }
 
-impl H3Record {
-    /// Creates a record of `kind` advertising `alpn`, with the TTL from `policy`.
+impl SvcRecord {
+    /// Creates an entry with no records, with the TTL for `kind` under `policy`.
     #[must_use]
-    pub fn new(alpn: AlpnList, kind: RecordKind, policy: &TtlPolicy) -> Self {
+    pub fn empty(kind: RecordKind, policy: &TtlPolicy) -> Self {
         Self {
-            alpn,
+            https: Vec::new(),
+            svcb: Vec::new(),
+            additional: Vec::new(),
             ttl: kind.ttl(policy),
             kind,
         }
     }
+
+    /// Creates an entry holding the single record `1 . alpn="…"`.
+    #[must_use]
+    #[cfg(test)]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "by value like the rest of the constructors; the list is a few short strings"
+    )]
+    pub fn new(alpn: AlpnList, kind: RecordKind, policy: &TtlPolicy) -> Self {
+        let params = BTreeMap::from([(KEY_ALPN, SvcParam::Alpn(alpn.to_wire()))]);
+        Self {
+            https: vec![ServiceBinding::service(1, params)],
+            ..Self::empty(kind, policy)
+        }
+    }
+
+    /// Returns every record, `HTTPS` first, each with its type.
+    pub fn bindings(&self) -> impl Iterator<Item = (BindingType, &ServiceBinding)> {
+        self.https
+            .iter()
+            .map(|binding| (BindingType::Https, binding))
+            .chain(self.svcb.iter().map(|binding| (BindingType::Svcb, binding)))
+    }
+
+    /// Returns the RRset of `binding_type`.
+    #[must_use]
+    pub fn rrset(&self, binding_type: BindingType) -> &[ServiceBinding] {
+        match binding_type {
+            BindingType::Https => &self.https,
+            BindingType::Svcb => &self.svcb,
+        }
+    }
+
+    /// Returns the first `HTTPS` record's ALPN list as `h3,h2`, for assertions.
+    #[cfg(test)]
+    pub(crate) fn alpn_text(&self) -> String {
+        match self
+            .https
+            .first()
+            .and_then(|binding| binding.params.get(&KEY_ALPN))
+        {
+            Some(SvcParam::Alpn(protocols)) => protocols.join(","),
+            _ => String::new(),
+        }
+    }
+
+    /// Returns the RRset of `binding_type`, mutably.
+    pub fn rrset_mut(&mut self, binding_type: BindingType) -> &mut Vec<ServiceBinding> {
+        match binding_type {
+            BindingType::Https => &mut self.https,
+            BindingType::Svcb => &mut self.svcb,
+        }
+    }
 }
 
-impl fmt::Display for H3Record {
-    /// Renders the zone-file presentation form.
+impl fmt::Display for SvcRecord {
+    /// Renders every record in zone-file presentation form, one per line.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} IN HTTPS 1 . alpn=\"{}\"", self.ttl, self.alpn)
+        let mut lines = self.bindings();
+
+        if let Some((binding_type, binding)) = lines.next() {
+            write!(f, "{} IN {binding_type} {binding}", self.ttl)?;
+        }
+        for (binding_type, binding) in lines {
+            write!(f, "\n{} IN {binding_type} {binding}", self.ttl)?;
+        }
+        Ok(())
     }
 }
 
@@ -161,7 +235,7 @@ impl fmt::Display for H3Record {
 ///
 /// A `BTreeMap` rather than a `HashMap` so that diffs, logs and test assertions
 /// are deterministically ordered.
-pub type RecordSet = std::collections::BTreeMap<Fqdn, H3Record>;
+pub type RecordSet = BTreeMap<Fqdn, SvcRecord>;
 
 #[cfg(test)]
 mod tests {
@@ -198,10 +272,10 @@ mod tests {
 
     #[test]
     fn record_renders_the_zone_file_presentation_form() {
-        let record = H3Record::new(alpn(), RecordKind::ClusterIp, &TtlPolicy::default());
+        let record = SvcRecord::new(alpn(), RecordKind::ClusterIp, &TtlPolicy::default());
         assert_eq!(record.to_string(), "30 IN HTTPS 1 . alpn=\"h3,h2\"");
 
-        let endpoint = H3Record::new(alpn(), RecordKind::Endpoint, &TtlPolicy::default());
+        let endpoint = SvcRecord::new(alpn(), RecordKind::Endpoint, &TtlPolicy::default());
         assert_eq!(endpoint.to_string(), "5 IN HTTPS 1 . alpn=\"h3,h2\"");
     }
 
@@ -243,8 +317,8 @@ mod tests {
     #[test]
     fn records_compare_by_value() {
         let policy = TtlPolicy::default();
-        let a = H3Record::new(alpn(), RecordKind::ClusterIp, &policy);
+        let a = SvcRecord::new(alpn(), RecordKind::ClusterIp, &policy);
         assert_eq!(a.clone(), a);
-        assert_ne!(a, H3Record::new(alpn(), RecordKind::Headless, &policy));
+        assert_ne!(a, SvcRecord::new(alpn(), RecordKind::Headless, &policy));
     }
 }

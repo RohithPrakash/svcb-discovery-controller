@@ -6,14 +6,14 @@
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: h3-discovery-controller
+  name: svcb-discovery-controller
   namespace: kube-system
   labels:
-    app.kubernetes.io/name: h3-discovery-controller
+    app.kubernetes.io/name: svcb-discovery-controller
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/name: h3-discovery-controller
+      app.kubernetes.io/name: svcb-discovery-controller
   policyTypes:
     - Ingress
     - Egress
@@ -25,6 +25,9 @@ spec:
       ports:
         - port: 8053
           protocol: TCP
+    # Any namespace, because the monitoring namespace's name varies. The
+    # metrics name misconfigured Services from every namespace, so on a
+    # multi-tenant cluster replace `{}` with a selector for that namespace.
     - from:
         - namespaceSelector: {}
           podSelector:
@@ -37,6 +40,13 @@ spec:
     # The API server only. The controller talks to nothing else — not even DNS,
     # since `dnsPolicy: Default` resolves the API server through the node's
     # resolver or a literal endpoint IP.
+    #
+    # As written this allows TCP 443/6443 to *any* destination, because the API
+    # server's address differs per cluster and cannot be named portably. To
+    # close it, patch in a `to:` with an ipBlock for your control plane, e.g.
+    # the endpoints of `kubectl get endpointslices -n default -l
+    # kubernetes.io/service-name=kubernetes` (and the `kubernetes` Service's
+    # ClusterIP, which some CNIs match before DNAT).
     - ports:
         - port: 443
           protocol: TCP

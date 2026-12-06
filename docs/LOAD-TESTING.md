@@ -28,7 +28,7 @@ measures CoreDNS, not us. The first run of this test peaked at about 4 queries
 per second reaching the controller for exactly that reason.
 
 The direct generator is
-[`examples/dns_load.rs`](../crates/h3-discovery-controller/examples/dns_load.rs),
+[`examples/dns_load.rs`](../crates/svcb-discovery-controller/examples/dns_load.rs),
 which reuses the same generated `DnsServiceClient` the integration tests do.
 
 ## Results

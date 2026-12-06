@@ -56,7 +56,7 @@ Nothing in the controller changes. Create the cluster without `kube-proxy`:
 # kind-config-cilium.yaml
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
-name: h3-discovery
+name: svcb-discovery
 networking:
   disableDefaultCNI: true
   kubeProxyMode: none
@@ -70,7 +70,7 @@ kind create cluster --config kind-config-cilium.yaml
 
 # The API server must be reachable by address, since kube-proxy is not there to
 # provide the kubernetes.default Service.
-API="$(kubectl get node h3-discovery-control-plane \
+API="$(kubectl get node svcb-discovery-control-plane \
     -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')"
 
 helm repo add cilium https://helm.cilium.io

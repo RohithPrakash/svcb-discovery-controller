@@ -50,6 +50,38 @@ spec:
       protocol: UDP
       appProtocol: h3
 ---
+# General RFC 9460 records, written in zone-file presentation format: a
+# ServiceMode RRset with a non-default port and a fallback target, and an SVCB
+# record for a non-HTTP scheme at its attrleaf name. The controller adds
+# ipv4hint/ipv6hint from the ClusterIP to records that target this Service.
+apiVersion: v1
+kind: Service
+metadata:
+  name: rfc9460-demo
+  namespace: prod
+  annotations:
+    dns.k8s.io/https: |
+      1 . alpn=h3,h2 port=8443
+      2 http3-backend.prod.svc.cluster.local. alpn=h2
+    dns.k8s.io/svcb: |
+      _853._dns 1 rfc9460-demo.prod.svc.cluster.local. alpn=dot port=853
+spec:
+  selector:
+    app: web
+  ports:
+    - name: https-tcp
+      port: 8443
+      targetPort: 8443
+      protocol: TCP
+    - name: https-udp
+      port: 8443
+      targetPort: 8443
+      protocol: UDP
+    - name: dot
+      port: 853
+      targetPort: 8443
+      protocol: TCP
+---
 # A control: no annotation, no HTTP/3 port pair. Must never get an HTTPS record.
 apiVersion: v1
 kind: Service

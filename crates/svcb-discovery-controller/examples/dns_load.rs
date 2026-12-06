@@ -12,7 +12,7 @@
 //!
 //! Names are read from stdin, one per line. Latency reported here is
 //! round-trip and includes the transport; the controller's own
-//! `h3_dns_query_duration_seconds` histogram measures just its internal work,
+//! `svcb_dns_query_duration_seconds` histogram measures just its internal work,
 //! and the gap between the two is the transport cost.
 
 use std::io::BufRead as _;
@@ -20,10 +20,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use h3_discovery_controller::dns::codec::encode_query;
-use h3_discovery_controller::dns::{DnsPacket, DnsServiceClient};
 use hickory_proto::op::Message;
 use hickory_proto::rr::RecordType;
+use svcb_discovery_controller::dns::codec::encode_query;
+use svcb_discovery_controller::dns::{DnsPacket, DnsServiceClient};
 
 /// Counters shared by every worker.
 #[derive(Debug, Default)]

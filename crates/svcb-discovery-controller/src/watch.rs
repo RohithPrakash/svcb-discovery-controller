@@ -21,7 +21,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use futures::{Stream, TryStreamExt as _};
+use futures::{FutureExt as _, Stream, StreamExt as _, TryStreamExt as _};
 use k8s_openapi::api::core::v1::Service;
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::runtime::reflector::{ObjectRef, Store};
@@ -30,7 +30,6 @@ use kube::{Api, Client, Resource};
 
 use crate::config::Config;
 use crate::derive::{DeriveContext, derive_records, owner_key};
-use crate::error::Result;
 use crate::index::SliceIndex;
 use crate::metrics::SharedMetrics;
 use crate::model::OwnerKey;
@@ -89,17 +88,15 @@ where
         self.stores.iter().flat_map(Store::state).collect()
     }
 
-    /// Resolves once every cache has completed its initial list.
+    /// Returns `true` once every cache has completed its initial list.
     ///
-    /// Returns `false` if any writer was dropped before listing finished, which
-    /// means that watch is gone and readiness must not be announced.
-    pub async fn wait_until_ready(&self) -> bool {
-        for store in &self.stores {
-            if store.wait_until_ready().await.is_err() {
-                return false;
-            }
-        }
-        true
+    /// A non-blocking check: the main loop calls it after each event, so that
+    /// readiness follows the resync that publishes records rather than racing it.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.stores
+            .iter()
+            .all(|store| matches!(store.wait_until_ready().now_or_never(), Some(Ok(()))))
     }
 }
 
@@ -152,6 +149,7 @@ impl Reconciler {
         let reference = ObjectRef::<Service>::new(&owner.name).within(&owner.namespace);
 
         let Some(service) = self.services.get(&reference) else {
+            self.metrics.set_service_invalid(owner, false);
             let removed = self.records.remove_owner(owner);
             if removed > 0 {
                 tracing::info!(%owner, removed, "retracted records for a departed Service");
@@ -180,6 +178,7 @@ impl Reconciler {
             Ok(desired) => {
                 let stats = self.records.apply(owner, desired);
                 self.metrics.observe_reconcile_ok();
+                self.metrics.set_service_invalid(owner, false);
 
                 if !stats.is_noop() {
                     tracing::info!(
@@ -193,12 +192,13 @@ impl Reconciler {
             }
             Err(error) => {
                 self.metrics.observe_reconcile_invalid();
+                self.metrics.set_service_invalid(owner, true);
                 let removed = self.records.remove_owner(owner);
                 tracing::warn!(
                     %owner,
                     %error,
                     removed,
-                    "Service is misconfigured for HTTP/3 discovery; records retracted"
+                    "Service's DNS record configuration is invalid; records retracted"
                 );
             }
         }
@@ -228,6 +228,7 @@ impl Reconciler {
         }
 
         let retracted = self.records.retain_owners(&live);
+        self.metrics.retain_invalid(&live);
         tracing::info!(
             services = live.len(),
             retracted,
@@ -237,23 +238,43 @@ impl Reconciler {
         );
     }
 
+    /// Resyncs once every cache has listed.
+    ///
+    /// Each stream ends its list with `InitDone`, so at startup there are two
+    /// per scope. Resyncing on each would recompute the whole cluster that
+    /// many times, mostly against caches that are still empty; waiting for the
+    /// last one does it once. A later relist of a single stream finds every
+    /// cache ready and resyncs straight away.
+    fn resync_if_synced(&self) {
+        if self.caches_synced() {
+            self.resync();
+        }
+    }
+
+    /// Returns `true` once every Service and EndpointSlice cache has listed.
+    fn caches_synced(&self) -> bool {
+        self.services.is_ready() && self.endpoint_slices.is_ready()
+    }
+
     /// Applies a `Service` watch event.
     fn on_service_event(&self, event: &watcher::Event<Service>) {
         self.metrics.observe_service_event();
 
         match event {
-            watcher::Event::Apply(service)
-            | watcher::Event::Delete(service)
-            | watcher::Event::InitApply(service) => {
+            watcher::Event::Apply(service) | watcher::Event::Delete(service) => {
                 if let Some(owner) = owner_key(service) {
                     self.reconcile(&owner);
                 }
             }
+            // During a (re)list the reflector buffers objects and only swaps
+            // them into the store at `InitDone`, so a reconcile here would read
+            // the old store. The resync at `InitDone` covers every object.
+            watcher::Event::InitApply(_) => {}
             watcher::Event::Init => {
                 self.metrics.observe_watch_restart();
                 tracing::info!("Service watch (re)started");
             }
-            watcher::Event::InitDone => self.resync(),
+            watcher::Event::InitDone => self.resync_if_synced(),
         }
     }
 
@@ -267,9 +288,10 @@ impl Reconciler {
         // one it was taken from, so the old Service stops publishing a pod
         // record it no longer backs.
         let affected = match event {
-            watcher::Event::Apply(slice) | watcher::Event::InitApply(slice) => {
-                self.slice_index.apply(slice)
-            }
+            watcher::Event::Apply(slice) => self.slice_index.apply(slice),
+            // See `on_service_event`: the resync at `InitDone` rebuilds the
+            // index from the new store.
+            watcher::Event::InitApply(_) => Vec::new(),
             watcher::Event::Delete(slice) => self.slice_index.remove(slice),
             watcher::Event::Init => {
                 self.metrics.observe_watch_restart();
@@ -277,7 +299,7 @@ impl Reconciler {
                 Vec::new()
             }
             watcher::Event::InitDone => {
-                self.resync();
+                self.resync_if_synced();
                 Vec::new()
             }
         };
@@ -299,29 +321,36 @@ enum Trigger {
 
 /// Watches both resources until the process is asked to stop.
 ///
-/// Returns only on an unrecoverable watch error; transient API failures are
-/// retried inside [`mod@watcher`] with backoff, which surfaces as an `Init` event
-/// and a resync once the stream re-establishes.
-///
-/// # Errors
-///
-/// Returns [`Error::Watch`](crate::error::Error::Watch) if a watch stream
-/// terminates unrecoverably.
+/// Watch errors are never fatal. [`mod@watcher`] yields every failure (an API
+/// server restart, a `410 Gone` on resume, a dropped connection) as an item and
+/// recovers on the next poll; `default_backoff` spaces those polls out. Ending
+/// the process instead would take both replicas down together, since they see
+/// the same API server failures at the same moment, and leave CoreDNS with no
+/// upstream at all. Records keep being served from the last known state, and a
+/// recovered watch surfaces as `Init` and a resync.
 pub async fn run(
     client: Client,
     config: &Config,
     records: Arc<RecordStore>,
     metrics: SharedMetrics,
-) -> Result<()> {
+) {
     let scopes = config.watch_scopes();
 
     let mut service_stores = Vec::with_capacity(scopes.len());
     let mut slice_stores = Vec::with_capacity(scopes.len());
     let mut streams: Vec<TriggerStream> = Vec::with_capacity(scopes.len() * 2);
 
+    // The caches hold every Service and EndpointSlice in scope, not just the
+    // HTTP/3 ones, so strip what derivation never reads before it is stored:
+    // `managedFields` and annotations such as kubectl's last-applied copy of
+    // the whole object can outweigh the rest of it.
+    let context = config.derive_context();
+    let wanted = context.annotation_keys().map(str::to_owned);
+
     // One watch stream, and one reflector cache, per scope and resource. The
     // cluster-wide case is simply the single scope `None`.
     for scope in &scopes {
+        let wanted = wanted.clone();
         let (services, service_writer) = reflector::store::<Service>();
         let (slices, slice_writer) = reflector::store::<EndpointSlice>();
 
@@ -332,11 +361,23 @@ pub async fn run(
         // concrete types; `select_all` needs one uniform, `Unpin` type.
         streams.push(Box::pin(
             watcher(service_api, watcher::Config::default())
+                .default_backoff()
+                .modify(move |service: &mut Service| {
+                    service.metadata.managed_fields = None;
+                    if let Some(annotations) = service.metadata.annotations.as_mut() {
+                        annotations.retain(|key, _| wanted.contains(key));
+                    }
+                })
                 .reflect(service_writer)
                 .map_ok(|event| Trigger::Service(Box::new(event))),
         ));
         streams.push(Box::pin(
             watcher(slice_api, watcher::Config::default())
+                .default_backoff()
+                .modify(|slice: &mut EndpointSlice| {
+                    slice.metadata.managed_fields = None;
+                    slice.metadata.annotations = None;
+                })
                 .reflect(slice_writer)
                 .map_ok(|event| Trigger::EndpointSlice(Box::new(event))),
         ));
@@ -363,30 +404,39 @@ pub async fn run(
         "watching Services and EndpointSlices"
     );
 
-    // Readiness is gated on every cache completing its initial list, so that
-    // CoreDNS is never routed to a pod that would answer NODATA for records it
-    // simply has not learned yet. With several namespaces that means all of
-    // them: a replica that has listed two of three would serve a partial view.
-    tokio::spawn({
-        let metrics = Arc::clone(&metrics);
-        async move {
-            if services.wait_until_ready().await && endpoint_slices.wait_until_ready().await {
-                metrics.set_ready(true);
-                tracing::info!("reflector caches synced; ready to serve");
-            }
-        }
-    });
-
     let mut stream = futures::stream::select_all(streams);
 
-    while let Some(trigger) = stream.try_next().await? {
-        match trigger {
-            Trigger::Service(event) => reconciler.on_service_event(&event),
-            Trigger::EndpointSlice(event) => reconciler.on_endpoint_slice_event(&event),
+    while let Some(item) = stream.next().await {
+        if item.is_ok() {
+            metrics.observe_watch_event();
+        }
+        match item {
+            Ok(Trigger::Service(event)) => reconciler.on_service_event(&event),
+            Ok(Trigger::EndpointSlice(event)) => reconciler.on_endpoint_slice_event(&event),
+            Err(error) => {
+                metrics.observe_watch_error();
+                tracing::warn!(
+                    error = %crate::error::render_chain(&error),
+                    "watch error; retrying with backoff and serving the last known records"
+                );
+            }
+        }
+
+        // Readiness waits for every cache's initial list *and* for the resync
+        // that list's `InitDone` triggers, which this loop has just run. The
+        // reflector marks a store ready before that event reaches us, so
+        // checking from a separate task would announce readiness while the
+        // record store is still empty, and CoreDNS would cache NODATA for
+        // every name. With several namespaces every scope must be listed: a
+        // replica that has listed two of three would serve a partial view.
+        if !metrics.is_ready() && reconciler.caches_synced() {
+            metrics.mark_ready();
+            tracing::info!(
+                records = reconciler.records.len(),
+                "initial sync complete; ready to serve"
+            );
         }
     }
-
-    Ok(())
 }
 
 /// A boxed watch stream, uniform across resources and scopes.
@@ -440,8 +490,12 @@ mod tests {
 
     impl Harness {
         fn new() -> Self {
-            let services = Writer::<Service>::default();
-            let slices = Writer::<EndpointSlice>::default();
+            // Both caches start listed, as they are once the controller is up;
+            // the tests then drive relists explicitly.
+            let mut services = Writer::<Service>::default();
+            services.apply_watcher_event(&watcher::Event::InitDone);
+            let mut slices = Writer::<EndpointSlice>::default();
+            slices.apply_watcher_event(&watcher::Event::InitDone);
             let index = Arc::new(SliceIndex::new());
             let records = Arc::new(RecordStore::new());
             let metrics: SharedMetrics = Arc::new(Metrics::new());
@@ -455,6 +509,8 @@ mod tests {
                 DeriveContext {
                     cluster_domain: Fqdn::parse("cluster.local").unwrap(),
                     annotation: DEFAULT_ALPN_ANNOTATION.to_owned(),
+                    https_annotation: crate::derive::DEFAULT_HTTPS_ANNOTATION.to_owned(),
+                    svcb_annotation: crate::derive::DEFAULT_SVCB_ANNOTATION.to_owned(),
                     ttl: TtlPolicy::default(),
                 },
             );
@@ -519,7 +575,7 @@ mod tests {
         assert_eq!(harness.names(), vec!["api.prod.svc.cluster.local."]);
         assert_eq!(
             harness
-                .metric("h3_reconcile_total{result=\"ok\"}")
+                .metric("svcb_reconcile_total{result=\"ok\"}")
                 .split(' ')
                 .next_back(),
             Some("1")
@@ -536,7 +592,7 @@ mod tests {
         // was nothing wrong with it, it simply publishes nothing.
         assert!(
             harness
-                .metric("h3_reconcile_total{result=\"ok\"}")
+                .metric("svcb_reconcile_total{result=\"ok\"}")
                 .ends_with(" 1")
         );
     }
@@ -578,7 +634,7 @@ mod tests {
         );
         assert!(
             harness
-                .metric("h3_reconcile_total{result=\"invalid\"}")
+                .metric("svcb_reconcile_total{result=\"invalid\"}")
                 .ends_with(" 1")
         );
     }
@@ -694,7 +750,7 @@ mod tests {
         assert!(harness.records.is_empty());
         assert!(
             harness
-                .metric("h3_watch_events_total{resource=\"endpointslice\"}")
+                .metric("svcb_watch_events_total{resource=\"endpointslice\"}")
                 .ends_with(" 1")
         );
     }
@@ -731,7 +787,7 @@ mod tests {
             .records
             .lookup(&Fqdn::parse("api.prod.svc.cluster.local").unwrap())
             .unwrap();
-        assert_eq!(record.alpn.to_string(), "h3,h2");
+        assert_eq!(record.alpn_text(), "h3,h2");
         assert_eq!(record.ttl, 5, "headless services use the short TTL");
     }
 
@@ -769,7 +825,7 @@ mod tests {
         }
 
         assert_eq!(harness.names(), vec!["kept.prod.svc.cluster.local."]);
-        assert!(harness.metric("h3_watch_restarts_total ").ends_with(" 1"));
+        assert!(harness.metric("svcb_watch_restarts_total ").ends_with(" 1"));
     }
 
     #[test]
@@ -825,12 +881,12 @@ mod tests {
 
         assert!(
             harness
-                .metric("h3_watch_events_total{resource=\"service\"}")
+                .metric("svcb_watch_events_total{resource=\"service\"}")
                 .ends_with(" 1")
         );
         assert!(
             harness
-                .metric("h3_watch_events_total{resource=\"endpointslice\"}")
+                .metric("svcb_watch_events_total{resource=\"endpointslice\"}")
                 .ends_with(" 2")
         );
     }
@@ -1003,5 +1059,72 @@ mod tests {
 
         let good = slice("prod", "api", &[]);
         assert_eq!(slice_owner(&good), Some(OwnerKey::new("prod", "api")));
+    }
+
+    #[test]
+    fn startup_publishes_once_every_cache_has_listed() {
+        let mut services = Writer::<Service>::default();
+        let mut slices = Writer::<EndpointSlice>::default();
+        let records = Arc::new(RecordStore::new());
+        let metrics: SharedMetrics = Arc::new(Metrics::new());
+        let reconciler = Reconciler::new(
+            Caches::new(vec![services.as_reader()]),
+            Caches::new(vec![slices.as_reader()]),
+            Arc::new(SliceIndex::new()),
+            Arc::clone(&records),
+            Arc::clone(&metrics),
+            Harness::new().reconciler.context.clone(),
+        );
+
+        let initial = annotated(service("prod", "api", vec![]), "h3");
+        for event in [
+            watcher::Event::Init,
+            watcher::Event::InitApply(initial),
+            watcher::Event::InitDone,
+        ] {
+            services.apply_watcher_event(&event);
+            reconciler.on_service_event(&event);
+        }
+        assert!(
+            records.is_empty(),
+            "the slice cache has not listed yet, so nothing is published"
+        );
+
+        for event in [
+            watcher::Event::<EndpointSlice>::Init,
+            watcher::Event::InitDone,
+        ] {
+            slices.apply_watcher_event(&event);
+            reconciler.on_endpoint_slice_event(&event);
+        }
+        assert_eq!(records.len(), 1, "the last InitDone runs the one resync");
+        assert!(
+            metrics
+                .render(&records)
+                .contains("svcb_reconcile_total{result=\"ok\"} 1")
+        );
+    }
+
+    #[test]
+    fn a_relist_clears_the_invalid_flag_of_a_service_deleted_while_disconnected() {
+        let mut harness = Harness::new();
+        harness.apply_service(annotated(service("prod", "broken", vec![]), "h3,,h2"));
+        assert!(
+            harness
+                .metric("svcb_service_config_invalid{")
+                .contains("name=\"broken\"")
+        );
+
+        for event in [watcher::Event::<Service>::Init, watcher::Event::InitDone] {
+            harness.services.apply_watcher_event(&event);
+            harness.reconciler.on_service_event(&event);
+        }
+
+        assert!(
+            !harness
+                .metrics
+                .render(&harness.records)
+                .contains("svcb_service_config_invalid{")
+        );
     }
 }

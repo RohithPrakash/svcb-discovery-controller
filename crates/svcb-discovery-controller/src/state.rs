@@ -15,11 +15,12 @@
 //! `DashMap` call.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use dashmap::DashMap;
 
 use crate::fqdn::Fqdn;
-use crate::model::{H3Record, OwnerKey, RecordSet};
+use crate::model::{OwnerKey, RecordSet, SvcRecord};
 
 /// What one [`RecordStore::apply`] changed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -51,7 +52,10 @@ impl ApplyStats {
 #[derive(Debug, Default)]
 pub struct RecordStore {
     /// The served records. Read on every DNS query.
-    records: DashMap<Fqdn, H3Record>,
+    ///
+    /// Values are `Arc`s so a lookup is a reference-count bump, not a deep
+    /// copy of every binding, while no shard lock outlives the call.
+    records: DashMap<Fqdn, Arc<SvcRecord>>,
     /// Which names each Service currently owns.
     ///
     /// Names are globally unique per owner: a Service FQDN embeds the Service's
@@ -71,12 +75,14 @@ impl RecordStore {
 
     /// Resolves `name` to its record, if one is published.
     ///
-    /// This is the data-plane hot path, budgeted at `< 1ms`. It clones the record
-    /// rather than returning a guard so that no shard lock is held while the
-    /// caller encodes a DNS response.
+    /// This is the data-plane hot path, budgeted at `< 1ms`. It returns a
+    /// shared handle rather than a guard so that no shard lock is held while
+    /// the caller encodes a DNS response.
     #[must_use]
-    pub fn lookup(&self, name: &Fqdn) -> Option<H3Record> {
-        self.records.get(name).map(|entry| entry.value().clone())
+    pub fn lookup(&self, name: &Fqdn) -> Option<Arc<SvcRecord>> {
+        self.records
+            .get(name)
+            .map(|entry| Arc::clone(entry.value()))
     }
 
     /// Makes `desired` the complete set of records owned by `owner`.
@@ -102,26 +108,37 @@ impl RecordStore {
             .unwrap_or_default();
 
         let mut stats = ApplyStats::default();
+        let names: BTreeSet<Fqdn> = desired.keys().cloned().collect();
 
-        for (name, record) in &desired {
-            match self.records.insert(name.clone(), record.clone()) {
+        // Consumed, so changed records move into their `Arc` uncopied.
+        for (name, record) in desired {
+            // Compare under a read guard first: on a resync or a slice event
+            // most records are unchanged, and rewriting them would take a
+            // shard write lock per record and block queries on that shard.
+            let unchanged = self
+                .records
+                .get(&name)
+                .is_some_and(|current| **current == record);
+            if unchanged {
+                stats.unchanged += 1;
+                continue;
+            }
+            match self.records.insert(name, Arc::new(record)) {
                 None => stats.added += 1,
-                Some(old) if old == *record => stats.unchanged += 1,
                 Some(_) => stats.updated += 1,
             }
         }
 
-        for stale in previous.iter().filter(|name| !desired.contains_key(*name)) {
+        for stale in previous.difference(&names) {
             if self.records.remove(stale).is_some() {
                 stats.removed += 1;
             }
         }
 
-        if desired.is_empty() {
+        if names.is_empty() {
             self.owners.remove(owner);
         } else {
-            self.owners
-                .insert(owner.clone(), desired.into_keys().collect());
+            self.owners.insert(owner.clone(), names);
         }
 
         stats
@@ -189,18 +206,17 @@ impl RecordStore {
     /// For diagnostics and tests only — it is `O(n)` and takes every shard lock
     /// in turn, so it must not be called from the query path.
     #[must_use]
+    #[cfg(test)]
     pub fn snapshot(&self) -> RecordSet {
         self.records
             .iter()
-            .map(|entry| (entry.key().clone(), entry.value().clone()))
+            .map(|entry| (entry.key().clone(), SvcRecord::clone(entry.value())))
             .collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
     use crate::alpn::AlpnList;
     use crate::model::{RecordKind, TtlPolicy};
@@ -209,11 +225,11 @@ mod tests {
         Fqdn::parse(raw).unwrap()
     }
 
-    fn record(alpn: &str, kind: RecordKind) -> H3Record {
-        H3Record::new(AlpnList::parse(alpn).unwrap(), kind, &TtlPolicy::default())
+    fn record(alpn: &str, kind: RecordKind) -> SvcRecord {
+        SvcRecord::new(AlpnList::parse(alpn).unwrap(), kind, &TtlPolicy::default())
     }
 
-    fn set(entries: &[(&str, H3Record)]) -> RecordSet {
+    fn set(entries: &[(&str, SvcRecord)]) -> RecordSet {
         entries
             .iter()
             .map(|(name, record)| (fqdn(name), record.clone()))
@@ -263,7 +279,7 @@ mod tests {
             .lookup(&fqdn("web-0.http3-backend.prod.svc.cluster.local"))
             .unwrap();
         assert_eq!(found.ttl, 5);
-        assert_eq!(found.alpn.to_string(), "h3,h2");
+        assert_eq!(found.alpn_text(), "h3,h2");
     }
 
     #[test]
@@ -339,8 +355,7 @@ mod tests {
             store
                 .lookup(&fqdn("api.prod.svc.cluster.local"))
                 .unwrap()
-                .alpn
-                .to_string(),
+                .alpn_text(),
             "h3,h2"
         );
     }
@@ -577,5 +592,27 @@ mod tests {
 
         assert!(store.is_empty());
         assert_eq!(store.owner_count(), 0);
+    }
+
+    #[test]
+    fn reapplying_identical_records_leaves_the_stored_entries_untouched() {
+        let store = RecordStore::new();
+        let owner = OwnerKey::new("prod", "api");
+        let desired = set(&[(
+            "api.prod.svc.cluster.local",
+            record("h3", RecordKind::ClusterIp),
+        )]);
+
+        assert_eq!(store.apply(&owner, desired.clone()).added, 1);
+        let before = store.lookup(&fqdn("api.prod.svc.cluster.local")).unwrap();
+
+        let stats = store.apply(&owner, desired);
+        assert_eq!(stats.unchanged, 1);
+        assert!(stats.is_noop());
+        let after = store.lookup(&fqdn("api.prod.svc.cluster.local")).unwrap();
+        assert!(
+            Arc::ptr_eq(&before, &after),
+            "an unchanged record is not rewritten"
+        );
     }
 }

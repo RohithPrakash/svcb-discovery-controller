@@ -62,7 +62,7 @@ async fn readyz(State(state): State<HealthState>) -> impl IntoResponse {
     if state.metrics.is_ready() {
         (StatusCode::OK, "ready\n")
     } else {
-        (StatusCode::SERVICE_UNAVAILABLE, "syncing\n")
+        (StatusCode::SERVICE_UNAVAILABLE, "not ready\n")
     }
 }
 
@@ -127,9 +127,9 @@ mod tests {
 
         let (status, body, _) = get_path(router.clone(), "/readyz").await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(body, "syncing\n");
+        assert_eq!(body, "not ready\n");
 
-        metrics.set_ready(true);
+        metrics.mark_ready();
 
         let (status, body, _) = get_path(router, "/readyz").await;
         assert_eq!(status, StatusCode::OK);
@@ -143,8 +143,8 @@ mod tests {
 
         assert_eq!(status, StatusCode::OK);
         assert_eq!(content_type.as_deref(), Some(PROMETHEUS_CONTENT_TYPE));
-        assert!(body.contains("# TYPE h3_records gauge"));
-        assert!(body.contains("h3_ready 0"));
+        assert!(body.contains("# TYPE svcb_records gauge"));
+        assert!(body.contains("svcb_ready 0"));
     }
 
     #[tokio::test]

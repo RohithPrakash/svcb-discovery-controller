@@ -57,6 +57,16 @@ event, so `InitDone` triggers a full resync that reconciles every live Service
 and prunes owners that no longer exist. Without it, a Service deleted during a
 network partition would be served forever.
 
+`InitApply` events reconcile nothing: the reflector buffers a relist and swaps
+it into the store only at `InitDone`, so a reconcile then would read the old
+store. The resync also waits until *every* cache has listed — at startup that is
+one resync rather than one per stream, most of them against empty caches.
+
+The caches strip what derivation never reads (`managedFields`, and every
+annotation but the three the controller is configured to read) before storing an
+object, since they hold every Service and EndpointSlice in scope, not only the
+HTTP/3 ones.
+
 ## Ownership and retraction
 
 Every record carries an `OwnerKey` (namespace + Service name), and the store
@@ -75,8 +85,11 @@ first can deadlock. Every method in `state.rs` therefore takes at most one guard
 at a time — the owner index is read into an owned value and its guard dropped
 *before* the record map is touched.
 
-`lookup` clones the record rather than returning a guard, so no shard lock is
-held while a DNS response is encoded.
+Records are stored as `Arc`s: `lookup` bumps a reference count rather than
+returning a guard or copying the record, so no shard lock is held while a DNS
+response is encoded. `apply` compares under a read guard first and writes only
+records that changed, so a resync or a slice event over mostly unchanged state
+takes no write locks on the shards queries are reading.
 
 ## DNS response semantics
 
@@ -90,8 +103,37 @@ applies to the whole name, not just the queried type. Returning it would
 suppress every other lookup for that Service for the duration of the negative
 cache. A synthetic SOA accompanies the NODATA to bound how long it is cached.
 
-**Non-`HTTPS` types are also NODATA**, leaving `A`, `AAAA` and `SRV` to the
-`kubernetes` plugin, which owns them.
+**Other types are also NODATA**, leaving `A`, `AAAA` and `SRV` to the
+`kubernetes` plugin, which owns them. So is an `SVCB` query for a name that only
+has `HTTPS` records, and the reverse.
+
+**Additional records are optional.** RFC 9460 §4.2 lets an authoritative
+server include the target's `A`/`AAAA` records. We include the addresses we
+derived from the cluster, but if they would push the response past the
+client's buffer (512 bytes, or the EDNS size we echo) they are dropped, never
+the answer truncated.
+
+## RFC 9460 coverage
+
+`src/svcb.rs` holds the model, parser and validator; `src/derive.rs` decides
+what is published; `src/dns/codec.rs` serves it.
+
+| RFC 9460 | Where |
+|---|---|
+| §2.1, Appendix A presentation format and escapes | `svcb::parse_rrsets`, `Display for ServiceBinding` |
+| §2.2 wire format, keys in ascending order | `ServiceBinding::to_wire` (params live in a `BTreeMap`) |
+| §2.3 attrleaf owner names | owner prefixes in `svcb::parse_rrsets` |
+| §2.4 AliasMode and ServiceMode, §2.5 `.` targets | `svcb::validate_rrset`, `ServiceBinding::effective_target` |
+| §4.2 additional-section addresses | `derive::attach_addresses`, `Responder::respond` |
+| §7 `alpn`, `no-default-alpn`, `port`, hints, §8 `mandatory` | `svcb::parse_value`, `svcb::validate_record` |
+| §9.1 `HTTPS` ports other than 443 | `derive::generated_https` adds `port` |
+| RFC 9461 `dohpath`, RFC 9540 `ohttp`, generic `keyNNNNN` | `svcb::parse_value` |
+
+Out of scope, because this is an authoritative source and not a client: the
+client-side selection rules of §3 and the resolver behaviour of §4.1, and
+DNSSEC. The parser was written here rather than borrowed from `hickory-proto`'s
+zone parser, which does not implement the Appendix A escapes or reject repeated
+keys.
 
 **Out-of-zone names are REFUSED.** We are not authoritative for them. The `view`
 expression means this should never happen in the shipped configuration; making
@@ -130,8 +172,8 @@ a block.
 
 `view` operates one level up: server blocks sharing a zone and port are
 evaluated top to bottom, and the first whose expression matches handles the
-query. Routing on `type() == 'HTTPS'` diverts type-65 before the `kubernetes`
-plugin runs at all.
+query. Routing on the query type diverts types 65 and 64 before the
+`kubernetes` plugin runs at all.
 
 ### The upstream has to be an IP
 
@@ -139,7 +181,7 @@ plugin runs at all.
 address, a `unix://` socket or a resolv.conf-style file — and rejects anything
 else with *"not an IP address or file"*, at config-parse time, so CoreDNS
 crash-loops rather than degrading. That rules out the obvious
-`grpc . h3-discovery-controller.kube-system.svc.cluster.local:8053`.
+`grpc . svcb-discovery-controller.kube-system.svc.cluster.local:8053`.
 
 The Corefile must therefore name the controller Service by address, which in
 turn means the Service needs a pinned `clusterIP` — otherwise the address would
@@ -166,9 +208,20 @@ Each replica independently derives the same records from the same watch stream,
 so both can serve simultaneously. Leader election would add a lease, a failover
 gap and a dependency, and buy nothing.
 
-CoreDNS load-balances across the Service endpoints, and `maxUnavailable: 0`
-plus a `PodDisruptionBudget` keeps at least one replica answering through a
-rollout.
+CoreDNS reaches the replicas through the Service, but holds one long-lived
+HTTP/2 connection to whichever replica it reached first. The gRPC server sends
+`GOAWAY` after five minutes (`max_connection_age`), so CoreDNS reconnects
+through the Service. That gives every replica a fresh chance at the traffic each
+cycle, not an even split: kube-proxy picks at random, so two CoreDNS pods land
+on the same replica about half the time (seen on kind), and a new replica may
+wait more than one cycle.
+`maxUnavailable: 0` plus a `PodDisruptionBudget` keeps at least one replica
+answering through a rollout.
+
+The replicas watch independently, so they can briefly disagree: after a change,
+each publishes once its own watch delivers the event, typically within
+milliseconds of the other. A client whose CoreDNS reaches the lagging replica
+sees the old record for at most that gap, plus whatever TTL it then caches.
 
 ## Failure posture
 
@@ -177,17 +230,68 @@ invalid, the previous records are withdrawn rather than left in place. Serving
 records the operator has since invalidated is worse than serving none — the
 operator can see a missing record; they cannot see a stale one.
 
-**Readiness is gated on reflector sync.** `/readyz` fails until both caches have
-completed their initial list, so CoreDNS is never routed to a replica that would
-answer NODATA for records it simply has not learned yet.
+**Readiness is gated on the first publish, not just reflector sync.** `/readyz`
+fails until every cache has completed its initial list *and* the resync that
+list triggers has published records. The reflector marks its store ready before
+the `InitDone` event reaches the reconcile loop, so readiness is set from that
+loop after the resync; checking it from a separate task let a probe through
+while the record store was still empty, and CoreDNS cached NODATA for every name.
+
+**Watch errors are retried, never fatal.** Every watcher runs with
+`default_backoff()`, and the reconcile loop logs and counts a stream error
+(`svcb_watch_errors_total`) instead of returning it. Both replicas see the same
+API server failure at the same moment — an upgrade, a `410 Gone`, a dropped
+connection — so exiting on one would take down every upstream CoreDNS has.
+While the API server is unreachable the last known records keep being served.
+
+**Shutdown drains.** On `SIGTERM` the watch loop stops, `/readyz` fails, and
+the servers keep answering for `--drain-delay` (5s) while kube-proxy and CoreDNS
+move to the other replica; they then stop gracefully — gRPC sends `GOAWAY` — and
+in-flight queries get up to 5s more. The two add up to less than the 15s
+termination grace period.
+
+**Tasks are isolated.** The watch loop, the gRPC server and the HTTP server are
+separate tasks, so a large resync never delays an answer or a probe. If any of
+them ends or panics, the process exits rather than running without it.
+
+**Per-Service failure is visible.** `svcb_service_config_invalid{namespace,name}`
+names every Service whose records are withdrawn for an invalid configuration,
+and `svcb_last_watch_event_timestamp_seconds` shows when the records stopped
+tracking the API server.
 
 **No CPU limit.** Throttling a component on the DNS hot path turns a busy moment
-into cluster-wide latency. The memory limit is a real bound: the record store is
-the only thing that grows, and it grows with the number of HTTP/3 Services, not
-with query volume.
+into cluster-wide latency. The memory limit is a real bound: query volume
+allocates nothing that outlives the query. What grows is the reflector caches
+(every Service and EndpointSlice in scope, stripped of `managedFields` and
+unread annotations) and the record store (HTTP/3 Services only). For very large
+clusters, scope the controller with `--namespace` or raise the limit.
 
 **`dnsPolicy: Default`.** The controller's own DNS resolution must not depend on
 the DNS path it serves.
+
+## Tenant isolation
+
+Annotation text is written by whoever can edit a Service, in any namespace,
+and every Service is reconciled on the one watch loop. Work per Service is
+therefore bounded rather than trusted:
+
+- a record's owner name is always the Service's own name or an attrleaf name
+  under it, so one namespace cannot publish for another;
+- additional-section addresses come only from the Service's own ClusterIPs and
+  endpoints;
+- an annotation holds at most 64 records (`svcb::MAX_RECORDS`), keeping the
+  per-reconcile cost and the quadratic duplicate check trivial;
+- a record too large to encode is rejected at reconcile, not per query.
+
+The alternative — a reconcile loop per namespace, or per Service — would
+isolate cost without limits, but makes retraction ordering, relist resyncs and
+readiness much harder to reason about, for a threat the cap already removes.
+
+**Port 443 origins only.** The generated record sits at the Service name, which
+RFC 9460 §9.1 ties to origin port 443; it carries `port=` so 443 clients reach
+HTTP/3 on another port. A client of an origin on another port (for example
+`https://svc:8443/`) queries `_8443._https.<svc>` instead, which the operator
+publishes with the `dns.k8s.io/https` annotation.
 
 ## The Service-name index
 
@@ -196,7 +300,7 @@ cached `EndpointSlice` — on every watch event, for either resource. The events
 that trigger it arrive in bursts (a rollout, a scale-up), which is the worst
 time to be doing a linear pass.
 
-[`index.rs`](../crates/h3-discovery-controller/src/index.rs) maintains two maps:
+[`index.rs`](../crates/svcb-discovery-controller/src/index.rs) maintains two maps:
 
 ```text
 by_service: OwnerKey -> BTreeSet<slice name>     the lookup
