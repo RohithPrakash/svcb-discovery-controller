@@ -33,7 +33,7 @@ readonly SIZES="${SIZES:-200 800 2000}"
 readonly BURST="${BURST:-100}"
 readonly WINDOW="${WINDOW:-60}"
 readonly OUT="${OUT:-${ROOT}/index-bench.csv}"
-readonly IMAGES="${IMAGES:-preindex=h3-controller:preindex indexed=ghcr.io/rohithprakash/svcb-discovery-controller:0.2.0}"
+readonly IMAGES="${IMAGES:-preindex=h3-controller:preindex indexed=ghcr.io/rohithprakash/svcb-discovery-controller:1.0.0}"
 
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 

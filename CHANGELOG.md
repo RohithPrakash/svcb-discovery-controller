@@ -9,6 +9,8 @@ a breaking change for an operator.
 
 ## [Unreleased]
 
+## [1.0.0] — 2026-12-06
+
 ### Added
 
 - **The rest of RFC 9460.** `SVCB` (type 64) records alongside `HTTPS`, written
@@ -305,7 +307,8 @@ implemented except the optional validating admission webhook.
   retracts the Service's records and is logged and counted — but rejection is
   asynchronous rather than at admission.
 
-[Unreleased]: https://github.com/RohithPrakash/svcb-discovery-controller/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/RohithPrakash/svcb-discovery-controller/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/RohithPrakash/svcb-discovery-controller/compare/v0.2.0...v1.0.0
 [0.2.0]: https://github.com/RohithPrakash/svcb-discovery-controller/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/RohithPrakash/svcb-discovery-controller/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/RohithPrakash/svcb-discovery-controller/releases/tag/v0.1.0
