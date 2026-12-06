@@ -24,7 +24,7 @@
 #   SIZES="200 800 2000" BURST=100 WINDOW=60 scripts/index-benchmark.sh
 set -euo pipefail
 
-readonly CLUSTER="${CLUSTER:-h3-discovery}"
+readonly CLUSTER="${CLUSTER:-svcb-discovery}"
 readonly CTX="kind-${CLUSTER}"
 readonly NS="${NS:-idxbench}"
 readonly ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -33,7 +33,7 @@ readonly SIZES="${SIZES:-200 800 2000}"
 readonly BURST="${BURST:-100}"
 readonly WINDOW="${WINDOW:-60}"
 readonly OUT="${OUT:-${ROOT}/index-bench.csv}"
-readonly IMAGES="${IMAGES:-preindex=h3-controller:preindex indexed=ghcr.io/rohithprakash/h3-discovery-controller:0.2.0}"
+readonly IMAGES="${IMAGES:-preindex=h3-controller:preindex indexed=ghcr.io/rohithprakash/svcb-discovery-controller:0.2.0}"
 
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 
@@ -83,7 +83,7 @@ except (ValueError, OSError):
     print(0); raise SystemExit
 total = 0
 for pod in summary.get("pods", []):
-    if pod.get("podRef", {}).get("name", "").startswith("h3-discovery-controller"):
+    if pod.get("podRef", {}).get("name", "").startswith("svcb-discovery-controller"):
         total += pod.get("cpu", {}).get("usageNanoCores") or 0
 print(total)
 ' 2>/dev/null)"
@@ -98,7 +98,7 @@ attach() {
     # Skip pods that are Terminating: they keep phase Running for a while
     # after a rollout and a port-forward to one never answers.
     pod="$(kubectl --context "${CTX}" -n kube-system get pods \
-        -l app.kubernetes.io/name=h3-discovery-controller \
+        -l app.kubernetes.io/name=svcb-discovery-controller \
         --field-selector=status.phase=Running -o json 2>/dev/null \
         | python3 -c '
 import json, sys
@@ -115,9 +115,9 @@ for pod in listing.get("items", []):
 
 use_image() {
     kubectl --context "${CTX}" -n kube-system set image \
-        deployment/h3-discovery-controller "controller=$1" >/dev/null
+        deployment/svcb-discovery-controller "controller=$1" >/dev/null
     kubectl --context "${CTX}" -n kube-system rollout status \
-        deployment/h3-discovery-controller --timeout=240s >/dev/null
+        deployment/svcb-discovery-controller --timeout=240s >/dev/null
     sleep 5
     attach
 }
@@ -180,7 +180,7 @@ for pair in ${IMAGES}; do
         render "${size}" | kubectl --context "${CTX}" apply -f - >/dev/null
 
         for _ in $(seq 1 120); do
-            published="$(metric h3_records)"
+            published="$(metric svcb_records)"
             [ -n "${published}" ] && [ "${published}" -ge "${size}" ] && break
             sleep 2
         done
@@ -188,7 +188,7 @@ for pair in ${IMAGES}; do
 
         names="$(seq 1 "${BURST}" | sed 's/^/s/;s/$/-slice/' | tr '\n' ' ')"
         attach
-        before_rec="$(metric 'h3_reconcile_total{result="ok"}')"
+        before_rec="$(metric 'svcb_reconcile_total{result="ok"}')"
         if [ -z "${before_rec}" ]; then
             log "${label}/${size}: metrics unreachable, skipped"
             continue
@@ -219,7 +219,7 @@ for pair in ${IMAGES}; do
         done
         wait "${churn_pid}" 2>/dev/null || true
 
-        after_rec="$(metric 'h3_reconcile_total{result="ok"}')"
+        after_rec="$(metric 'svcb_reconcile_total{result="ok"}')"
         [ -n "${after_rec}" ] || { log "${label}/${size}: lost metrics, skipped"; continue; }
 
         reconciles=$((after_rec - before_rec))

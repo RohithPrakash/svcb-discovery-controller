@@ -5,8 +5,10 @@
 # change.
 set -euo pipefail
 
-readonly CLUSTER="${CLUSTER:-h3-discovery}"
-readonly IMAGE="${IMAGE:-ghcr.io/rohithprakash/h3-discovery-controller:0.2.0}"
+readonly CLUSTER="${CLUSTER:-svcb-discovery}"
+# A local tag, so a dev build never shadows a released image in the local
+# Docker cache under the release's name.
+readonly IMAGE="${IMAGE:-svcb-discovery-controller:dev}"
 readonly ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
@@ -37,13 +39,15 @@ kind load docker-image "${IMAGE}" --name "${CLUSTER}"
 
 log "deploying the controller"
 kubectl --context "kind-${CLUSTER}" apply --kustomize "${ROOT}/deploy/base"
+kubectl --context "kind-${CLUSTER}" -n kube-system set image \
+    deployment/svcb-discovery-controller "controller=${IMAGE}"
 
 # The `grpc` plugin only accepts an IP upstream, so the Corefile has to carry
 # the controller Service's address literally. It is pinned in service.yaml, but
 # substituting the address the cluster actually allocated keeps this working on
 # a cluster with a different service CIDR.
 CLUSTER_IP="$(kubectl --context "kind-${CLUSTER}" -n kube-system get svc \
-    h3-discovery-controller -o jsonpath='{.spec.clusterIP}')"
+    svcb-discovery-controller -o jsonpath='{.spec.clusterIP}')"
 log "controller Service is at ${CLUSTER_IP}"
 
 log "patching CoreDNS (view plugin)"
@@ -54,7 +58,7 @@ kubectl --context "kind-${CLUSTER}" -n kube-system rollout restart deployment/co
 
 log "waiting for rollouts"
 kubectl --context "kind-${CLUSTER}" -n kube-system rollout status \
-    deployment/h3-discovery-controller --timeout=180s
+    deployment/svcb-discovery-controller --timeout=180s
 kubectl --context "kind-${CLUSTER}" -n kube-system rollout status \
     deployment/coredns --timeout=180s
 

@@ -46,7 +46,7 @@ mod tests {
     fn a_valid_filter_installs_once_and_then_reports_the_conflict() {
         // The subscriber is process-global, so both outcomes are asserted in one
         // test rather than racing across two.
-        assert!(init(LogFormat::Pretty, "h3_discovery_controller=debug,info").is_ok());
+        assert!(init(LogFormat::Pretty, "svcb_discovery_controller=debug,info").is_ok());
 
         let error = init(LogFormat::Json, "info").unwrap_err();
         assert!(

@@ -1,7 +1,8 @@
-# h3-discovery-controller
+# svcb-discovery-controller
 
-Automated DNS `HTTPS` (RFC 9460, type 65) records for HTTP/3 Services in
-Kubernetes.
+Automated DNS service-binding records — RFC 9460 `HTTPS` (type 65) and `SVCB`
+(type 64) — for Kubernetes Services, generated automatically for HTTP/3 and
+written by hand for anything else.
 
 A client that wants HTTP/3 normally has to connect over TCP first and read an
 `Alt-Svc` header before it learns that QUIC is available — a full round trip
@@ -16,7 +17,7 @@ the `grpc` plugin.
 ```text
   Service / EndpointSlice          in-memory record store            CoreDNS
   ───────────────────────          ────────────────────              ───────
-        kube-rs watch  ──────────▶  DashMap<Fqdn, H3Record>  ◀──────  gRPC
+        kube-rs watch  ──────────▶  DashMap<Fqdn, SvcRecord> ◀──────  gRPC
         (control plane)                                              (data plane)
 ```
 
@@ -36,7 +37,7 @@ CoreDNS, deploys the example workload and verifies the whole path with `dig`.
 
 ## Images
 
-Published to `ghcr.io/rohithprakash/h3-discovery-controller`, built and scanned
+Published to `ghcr.io/rohithprakash/svcb-discovery-controller`, built and scanned
 by CI and pushed only after every gate has passed.
 
 | Tag | Moves | Use |
@@ -81,6 +82,51 @@ The annotation wins when both are present, so it can *narrow* what the ports
 imply. The ALPN list is always normalised with HTTP/3 first, since clients
 prefer the earliest protocol they support.
 
+## General RFC 9460 records
+
+For anything the HTTP/3 triggers do not express, write the records yourself in
+RFC 9460 zone-file presentation format, one per line:
+
+```yaml
+metadata:
+  annotations:
+    dns.k8s.io/https: |
+      1 . alpn=h3,h2 port=8443 ech=AEn+DQBF...
+      2 backup.example.com. alpn=h2       ; a fallback endpoint
+      _9443._https 1 api.prod.svc.cluster.local. alpn=h3 port=9443
+    dns.k8s.io/svcb: |
+      _853._dns 1 api.prod.svc.cluster.local. alpn=dot port=853
+      _dns 1 doh.example.net. alpn=h2 dohpath=/dns-query{?dns}
+```
+
+Each line is `[owner-prefix] SvcPriority TargetName SvcParams…`:
+
+- **Owner.** `HTTPS` lines belong to the Service name, or to
+  `_<port>._https.<service>` with that prefix (RFC 9460 §9.1). `SVCB` lines must
+  start with `_<scheme>` or `_<port>._<scheme>` (§2.3), and may not use `http`
+  or `https`, which belong to `HTTPS` records.
+- **Modes.** `SvcPriority` 0 is **AliasMode**: it carries no parameters, must be
+  the only record at its name, and `0 .` means "service unavailable". Anything
+  else is **ServiceMode**, and one name can hold several ServiceMode records.
+- **TargetName** is `.` (the owner name) or an absolute name ending in `.`.
+  ServiceMode records at an attrleaf name must name a host, since `.` would
+  point clients at a name with no addresses.
+- **Parameters**: `mandatory`, `alpn`, `no-default-alpn`, `port`, `ipv4hint`,
+  `ech` (base64), `ipv6hint`, `dohpath` (RFC 9461), `ohttp` (RFC 9540), and
+  any other key as `keyNNNNN`. Values follow RFC 9460 Appendix A — quoting,
+  `\DDD` escapes, and `\,` inside value lists.
+
+The controller enforces the RFC's rules and rejects the Service's records,
+logging and counting the error, if any line breaks one: keys repeated, a
+`mandatory` key that is absent, lists itself or lists an automatically
+mandatory key (`port`, `no-default-alpn`), `no-default-alpn` without `alpn`, an
+AliasMode record with parameters or company, and a `dohpath` that is not a
+relative template using the `dns` variable. Errors name the line.
+
+`dns.k8s.io/https` replaces the generated record at the Service name; either
+annotation on its own is enough to publish. `ExternalName` Services publish
+nothing: their name is a CNAME, which cannot hold other records.
+
 ## What gets published
 
 | Service | Records | TTL |
@@ -88,9 +134,22 @@ prefer the earliest protocol they support.
 | `ClusterIP` | `<svc>.<ns>.svc.cluster.local` | 30s |
 | Headless | `<svc>.<ns>.svc.cluster.local` | 5s |
 | Headless | `<pod>.<svc>.<ns>.svc.cluster.local`, per ready endpoint | 5s |
+| Annotated | attrleaf names under `<svc>.<ns>.svc.cluster.local` | as the Service |
 
-Each is `1 . alpn="…"` — ServiceMode, targeting the owner name, so the endpoint
-is reached at the same name and port the `A` and `SRV` records already describe.
+The generated record is `1 . alpn="…"` — ServiceMode, targeting the owner name,
+so the endpoint is reached at the same name the `A` and `SRV` records describe.
+When HTTP/3 is served on a port other than 443 the record carries `port=<n>`,
+since an `HTTPS` record otherwise means 443; several HTTP/3 ports give one
+record each, 443 first.
+
+Per-pod records repeat the Service's ServiceMode records that target `.`.
+
+**Address hints.** Every ServiceMode record whose effective target is the
+Service or one of its pods gets `ipv4hint`/`ipv6hint` from the ClusterIPs, or
+from the ready endpoint addresses for headless Services, unless it sets a hint
+itself. The same addresses are sent as `A`/`AAAA` in the additional section
+(RFC 9460 §4.2), and dropped rather than truncating the answer when the response
+would outgrow the client's buffer. At most 8 addresses per family are used.
 
 The short TTL on headless records bounds how long a client can hold a record for
 a pod that has since restarted.
@@ -101,8 +160,8 @@ a name from `targetRef` would publish records that no `A` record backs.
 
 ## CoreDNS integration
 
-The `kubernetes` plugin does not answer type-65 queries **and does not fall
-through for them**. In `plugin/kubernetes/handler.go`, an HTTPS query reaches
+The `kubernetes` plugin does not answer type-65 or type-64 queries **and does
+not fall through for them**. In `plugin/kubernetes/handler.go`, an HTTPS query reaches
 the `default:` arm, which does a fake `A` lookup only to tell NODATA from
 NXDOMAIN; when the Service exists it returns an authoritative NODATA that ends
 the plugin chain without consulting `fallthrough`.
@@ -113,9 +172,9 @@ The shipped fix uses the `view` plugin to route on query type, *before* the
 ```corefile
 .:53 {
     view h3 {
-        expr type() == 'HTTPS' && name() matches '\\.svc\\.cluster\\.local\\.$'
+        expr (type() == 'HTTPS' || type() == 'SVCB') && name() matches '\\.svc\\.cluster\\.local\\.$'
     }
-    grpc . h3-discovery-controller.kube-system.svc.cluster.local:8053
+    grpc . svcb-discovery-controller.kube-system.svc.cluster.local:8053
     cache 30
 }
 
@@ -154,11 +213,12 @@ first block and resolves through `forward` as usual.
 
 ## Answering behaviour
 
-- **Hit** — one `HTTPS` record at the record's TTL, `AA` set.
+- **Hit** — every record of the queried type (`HTTPS` or `SVCB`) at the name's
+  TTL, `AA` set, with hinted addresses in the additional section.
 - **Miss, name in zone** — `NOERROR` with no answers, plus a synthetic SOA.
   Never `NXDOMAIN`: the name almost always *does* exist for `A`/`AAAA`, and a
   cached NXDOMAIN would suppress those lookups too (RFC 2308 §5).
-- **Non-`HTTPS` type** — also NODATA, leaving those types to the `kubernetes`
+- **Any other type**, or a name with no RRset of the queried type — also NODATA, leaving those types to the `kubernetes`
   plugin.
 - **Out of zone** — `REFUSED`. We are not authoritative for it.
 - **Malformed query** — `FORMERR`, with the request ID salvaged from the first
@@ -174,17 +234,20 @@ configuration the way Kubernetes tooling expects.
 
 | Flag | Env | Default |
 |---|---|---|
-| `--cluster-domain` | `H3_CLUSTER_DOMAIN` | `cluster.local` |
-| `--alpn-annotation` | `H3_ALPN_ANNOTATION` | `dns.k8s.io/alpn` |
-| `--namespace` | `H3_NAMESPACE` | all namespaces (repeatable, comma-separated) |
-| `--ttl-cluster-ip` | `H3_TTL_CLUSTER_IP` | `30` |
-| `--ttl-headless` | `H3_TTL_HEADLESS` | `5` |
-| `--ttl-negative` | `H3_TTL_NEGATIVE` | `5` |
-| `--shadow-suffix` | `H3_SHADOW_SUFFIX` | unset |
-| `--grpc-addr` | `H3_GRPC_ADDR` | `0.0.0.0:8053` |
-| `--http-addr` | `H3_HTTP_ADDR` | `0.0.0.0:8080` |
-| `--log-format` | `H3_LOG_FORMAT` | `json` |
-| `--log-filter` | `H3_LOG_FILTER` | `info` |
+| `--cluster-domain` | `SVCB_CLUSTER_DOMAIN` | `cluster.local` |
+| `--alpn-annotation` | `SVCB_ALPN_ANNOTATION` | `dns.k8s.io/alpn` |
+| `--https-annotation` | `SVCB_HTTPS_ANNOTATION` | `dns.k8s.io/https` |
+| `--svcb-annotation` | `SVCB_SVCB_ANNOTATION` | `dns.k8s.io/svcb` |
+| `--namespace` | `SVCB_NAMESPACE` | all namespaces (repeatable, comma-separated) |
+| `--ttl-cluster-ip` | `SVCB_TTL_CLUSTER_IP` | `30` |
+| `--ttl-headless` | `SVCB_TTL_HEADLESS` | `5` |
+| `--ttl-negative` | `SVCB_TTL_NEGATIVE` | `5` |
+| `--shadow-suffix` | `SVCB_SHADOW_SUFFIX` | unset |
+| `--grpc-addr` | `SVCB_GRPC_ADDR` | `0.0.0.0:8053` |
+| `--http-addr` | `SVCB_HTTP_ADDR` | `0.0.0.0:8080` |
+| `--drain-delay` | `SVCB_DRAIN_DELAY` | `5` (seconds served after `SIGTERM` with readiness failing) |
+| `--log-format` | `SVCB_LOG_FORMAT` | `json` |
+| `--log-filter` | `SVCB_LOG_FILTER` | `info` |
 
 ## Scoping the watch
 
@@ -194,7 +257,7 @@ and is repeatable or comma-separated:
 ```bash
 --namespace prod --namespace staging     # equivalent to
 --namespace prod,staging                 # equivalent to
-H3_NAMESPACE=prod,staging
+SVCB_NAMESPACE=prod,staging
 ```
 
 Each namespace gets its own watch stream and its own reflector cache, because a
@@ -216,7 +279,7 @@ never deletes what it is not given, so it would survive and the controller would
 still hold cluster-wide read access while looking scoped:
 
 ```bash
-kubectl delete clusterrole,clusterrolebinding h3-discovery-controller
+kubectl delete clusterrole,clusterrolebinding svcb-discovery-controller
 ```
  Edit both `rbac.yaml` and the
 `--namespace` argument in its `kustomization.yaml` to change the set — a
@@ -228,12 +291,23 @@ namespace in the argument without a matching `Role` makes the watch fail with a
 `GET /healthz` (liveness), `GET /readyz` (fails until both reflector caches have
 listed) and `GET /metrics` on port 8080.
 
-`h3_dns_query_duration_seconds` is bucketed around the `< 1ms` resolution
+`svcb_dns_query_duration_seconds` is bucketed around the `< 1ms` resolution
 budget, so the SLO is readable directly off `…_bucket{le="0.001"}`. Also
 exported:
-`h3_dns_queries_total{outcome}`, `h3_reconcile_total{result}`,
-`h3_watch_events_total{resource}`, `h3_records`, `h3_owner_services`,
-`h3_watch_restarts_total` and `h3_ready`.
+`svcb_dns_queries_total{outcome}`, `svcb_reconcile_total{result}`,
+`svcb_watch_events_total{resource}`, `svcb_records`, `svcb_owner_services`,
+`svcb_watch_restarts_total`, `svcb_watch_errors_total`, `svcb_ready`,
+`svcb_last_watch_event_timestamp_seconds` (the last Service or EndpointSlice
+change seen — it stands still on a quiet cluster, so pair it with
+`svcb_watch_errors_total` rising rather than alerting on it alone) and `svcb_service_config_invalid{namespace,name}` (one
+series per Service whose records were withdrawn for an invalid configuration).
+`svcb_records` counts names with published records, not individual records.
+
+The metrics port is reachable from any pod labelled
+`app.kubernetes.io/name: prometheus` in any namespace, and
+`svcb_service_config_invalid` carries Service names from every namespace. On a
+multi-tenant cluster, narrow the NetworkPolicy's metrics rule to your
+monitoring namespace.
 
 ## Security posture
 

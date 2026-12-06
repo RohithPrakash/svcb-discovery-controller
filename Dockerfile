@@ -24,14 +24,14 @@ WORKDIR /build
 # The stub sources carry doc comments because `missing_docs` is denied
 # workspace-wide — a bare `fn main() {}` does not compile under our own lints.
 COPY Cargo.toml Cargo.lock rust-toolchain.toml clippy.toml ./
-COPY crates/h3-discovery-controller/Cargo.toml crates/h3-discovery-controller/
+COPY crates/svcb-discovery-controller/Cargo.toml crates/svcb-discovery-controller/
 COPY proto proto
-COPY crates/h3-discovery-controller/build.rs crates/h3-discovery-controller/
-RUN mkdir -p crates/h3-discovery-controller/src \
-    && printf '//! placeholder\nfn main() {}\n' > crates/h3-discovery-controller/src/main.rs \
-    && printf '//! placeholder\n' > crates/h3-discovery-controller/src/lib.rs \
+COPY crates/svcb-discovery-controller/build.rs crates/svcb-discovery-controller/
+RUN mkdir -p crates/svcb-discovery-controller/src \
+    && printf '//! placeholder\nfn main() {}\n' > crates/svcb-discovery-controller/src/main.rs \
+    && printf '//! placeholder\n' > crates/svcb-discovery-controller/src/lib.rs \
     && cargo build --release --locked --target x86_64-unknown-linux-musl \
-    && rm -rf crates/h3-discovery-controller/src
+    && rm -rf crates/svcb-discovery-controller/src
 
 COPY crates crates
 
@@ -40,24 +40,24 @@ COPY crates crates
 #
 # `touch` defeats the cached stub's timestamp so cargo rebuilds our crate while
 # still reusing every dependency artefact from the layer above.
-RUN touch crates/h3-discovery-controller/src/main.rs \
-        crates/h3-discovery-controller/src/lib.rs \
+RUN touch crates/svcb-discovery-controller/src/main.rs \
+        crates/svcb-discovery-controller/src/lib.rs \
     && cargo build --release --locked --target x86_64-unknown-linux-musl \
-    && cp target/x86_64-unknown-linux-musl/release/h3-discovery-controller /h3-discovery-controller
+    && cp target/x86_64-unknown-linux-musl/release/svcb-discovery-controller /svcb-discovery-controller
 
 # --- Runtime ---------------------------------------------------------------
 FROM gcr.io/distroless/static-debian12:nonroot
 
-LABEL org.opencontainers.image.title="h3-discovery-controller" \
+LABEL org.opencontainers.image.title="svcb-discovery-controller" \
       org.opencontainers.image.description="Kubernetes controller generating DNS HTTPS (RFC 9460) records for HTTP/3 Services" \
       org.opencontainers.image.licenses="Apache-2.0" \
-      org.opencontainers.image.source="https://github.com/RohithPrakash/h3-discovery-controller"
+      org.opencontainers.image.source="https://github.com/RohithPrakash/svcb-discovery-controller"
 
-COPY --from=builder /h3-discovery-controller /usr/local/bin/h3-discovery-controller
+COPY --from=builder /svcb-discovery-controller /usr/local/bin/svcb-discovery-controller
 
 # 65532 is distroless's `nonroot`. Matched by runAsUser in the Deployment.
 USER 65532:65532
 
 EXPOSE 8053 8080
 
-ENTRYPOINT ["/usr/local/bin/h3-discovery-controller"]
+ENTRYPOINT ["/usr/local/bin/svcb-discovery-controller"]

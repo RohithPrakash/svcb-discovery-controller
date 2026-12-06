@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/h3-discovery-controller"]
+members = ["crates/svcb-discovery-controller"]
 resolver = "3"
 
 [workspace.package]
@@ -7,15 +7,16 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.98"
 license = "Apache-2.0"
-repository = "https://github.com/RohithPrakash/h3-discovery-controller"
+repository = "https://github.com/RohithPrakash/svcb-discovery-controller"
 authors = ["Rohith P"]
 
 [workspace.dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 clap = { version = "4.6.6", features = ["derive", "env"] }
 dashmap = "6.2.1"
+data-encoding = { version = "2.11.1", default-features = false, features = ["alloc"] }
 futures = "0.3.34"
-hickory-proto = { version = "0.26.1", default-features = false, features = ["std"] }
+hickory-proto = { version = "0.26.2", default-features = false, features = ["std"] }
 # Pinned to an explicit API version rather than `latest`: `latest` silently
 # retargets on a k8s-openapi patch bump, which can change field optionality and
 # break the build. v1_36 matches the node image shipped by kind v0.32.

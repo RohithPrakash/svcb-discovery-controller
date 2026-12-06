@@ -1,10 +1,10 @@
 apiVersion: v1
 kind: Service
 metadata:
-  name: h3-discovery-controller
+  name: svcb-discovery-controller
   namespace: kube-system
   labels:
-    app.kubernetes.io/name: h3-discovery-controller
+    app.kubernetes.io/name: svcb-discovery-controller
 spec:
   type: ClusterIP
   # Pinned, and it has to be. CoreDNS's `grpc` plugin resolves its upstream
@@ -19,7 +19,7 @@ spec:
   # scripts/kind-up.sh substitute the allocated address for you.
   clusterIP: 10.96.0.53
   selector:
-    app.kubernetes.io/name: h3-discovery-controller
+    app.kubernetes.io/name: svcb-discovery-controller
   ports:
     - name: grpc
       port: 8053
@@ -36,12 +36,12 @@ spec:
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
-  name: h3-discovery-controller
+  name: svcb-discovery-controller
   namespace: kube-system
   labels:
-    app.kubernetes.io/name: h3-discovery-controller
+    app.kubernetes.io/name: svcb-discovery-controller
 spec:
   minAvailable: 1
   selector:
     matchLabels:
-      app.kubernetes.io/name: h3-discovery-controller
+      app.kubernetes.io/name: svcb-discovery-controller

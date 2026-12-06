@@ -11,8 +11,8 @@ namespace: kube-system
 labels:
   - includeSelectors: false
     pairs:
-      app.kubernetes.io/name: h3-discovery-controller
-      app.kubernetes.io/part-of: h3-discovery
+      app.kubernetes.io/name: svcb-discovery-controller
+      app.kubernetes.io/part-of: svcb-discovery
       app.kubernetes.io/version: 0.2.0
       app.kubernetes.io/managed-by: kustomize
 
@@ -23,5 +23,5 @@ resources:
   - networkpolicy.yaml
 
 images:
-  - name: ghcr.io/rohithprakash/h3-discovery-controller
+  - name: ghcr.io/rohithprakash/svcb-discovery-controller
     newTag: 0.2.0

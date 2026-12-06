@@ -10,7 +10,7 @@
 #   SIZES="10 25 50" IMAGES="h3-controller:preindex ghcr.io/...:0.2.0" scripts/load-sweep.sh
 set -euo pipefail
 
-readonly CLUSTER="${CLUSTER:-h3-discovery}"
+readonly CLUSTER="${CLUSTER:-svcb-discovery}"
 readonly CTX="kind-${CLUSTER}"
 readonly ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
@@ -20,7 +20,7 @@ readonly DURATION="${DURATION:-90}"
 readonly OUT="${OUT:-${ROOT}/sweep.csv}"
 
 # `label=image` pairs. The label is what lands in the CSV.
-readonly IMAGES="${IMAGES:-preindex=h3-controller:preindex indexed=ghcr.io/rohithprakash/h3-discovery-controller:0.2.0}"
+readonly IMAGES="${IMAGES:-preindex=h3-controller:preindex indexed=ghcr.io/rohithprakash/svcb-discovery-controller:0.2.0}"
 
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 
@@ -28,9 +28,9 @@ log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 use_image() {
     local image="$1"
     kubectl --context "${CTX}" -n kube-system set image \
-        deployment/h3-discovery-controller "controller=${image}" >/dev/null
+        deployment/svcb-discovery-controller "controller=${image}" >/dev/null
     kubectl --context "${CTX}" -n kube-system rollout status \
-        deployment/h3-discovery-controller --timeout=240s >/dev/null
+        deployment/svcb-discovery-controller --timeout=240s >/dev/null
     # Counters are cumulative since pod start, so a fresh rollout is also what
     # gives each run a clean baseline.
     sleep 5

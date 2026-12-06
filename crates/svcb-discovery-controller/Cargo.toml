@@ -1,6 +1,6 @@
 [package]
-name = "h3-discovery-controller"
-description = "Kubernetes controller that generates DNS HTTPS (RFC 9460) records for HTTP/3 Services and serves them to CoreDNS over gRPC"
+name = "svcb-discovery-controller"
+description = "Kubernetes controller that generates DNS SVCB and HTTPS (RFC 9460) records for Kubernetes Services and serves them to CoreDNS over gRPC"
 readme = "../../README.md"
 keywords = ["kubernetes", "dns", "http3", "quic", "coredns"]
 categories = ["network-programming"]
@@ -18,6 +18,7 @@ workspace = true
 axum.workspace = true
 clap.workspace = true
 dashmap.workspace = true
+data-encoding.workspace = true
 futures.workspace = true
 hickory-proto.workspace = true
 k8s-openapi.workspace = true

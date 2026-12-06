@@ -9,21 +9,16 @@
 //! Nothing here touches the Kubernetes API or blocks; a lookup is one
 //! [`RecordStore`] read, which is what keeps the `< 1ms` budget realistic.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
-use hickory_proto::rr::rdata::svcb::{Alpn, SVCB, SvcParamKey, SvcParamValue};
-use hickory_proto::rr::rdata::{HTTPS, SOA};
+use hickory_proto::rr::rdata::{A, AAAA, HTTPS, SOA};
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType};
 
 use crate::fqdn::Fqdn;
 use crate::state::RecordStore;
-
-/// SvcPriority for a ServiceMode `HTTPS` record (RFC 9460 §2.4.2).
-///
-/// Priority 0 would be AliasMode; any non-zero value is ServiceMode, and 1 is
-/// the conventional choice for a sole record.
-const SVC_PRIORITY: u16 = 1;
+use crate::svcb::BindingType;
 
 /// Serial number for the synthetic SOA.
 ///
@@ -71,9 +66,9 @@ pub enum DnsError {
 /// How a query was answered, for logging and metrics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// An `HTTPS` record was returned.
+    /// `HTTPS` or `SVCB` records were returned.
     Answered,
-    /// The name is ours but has no `HTTPS` record: `NOERROR` with no answers.
+    /// The name is ours but has no record of the queried type: `NOERROR` with no answers.
     NoData,
     /// The name is outside our zone: `REFUSED`.
     Refused,
@@ -97,7 +92,7 @@ impl Outcome {
     }
 }
 
-/// Answers `HTTPS` queries from the record store.
+/// Answers `HTTPS` and `SVCB` queries from the record store.
 #[derive(Debug)]
 pub struct Responder {
     /// The published records.
@@ -198,28 +193,61 @@ impl Responder {
 
         // Any other type for a name we serve is a legitimate NODATA, not an
         // error: the `kubernetes` plugin owns A/AAAA/SRV for these names.
-        if query.query_type() != RecordType::HTTPS {
-            return Ok((self.no_data(response)?, Outcome::NoData));
-        }
+        let binding_type = match query.query_type() {
+            RecordType::HTTPS => BindingType::Https,
+            RecordType::SVCB => BindingType::Svcb,
+            _ => return Ok((self.no_data(response)?, Outcome::NoData)),
+        };
 
         let Some(record) = self.store.lookup(&name) else {
             return Ok((self.no_data(response)?, Outcome::NoData));
         };
+        let rrset = record.rrset(binding_type);
+        if rrset.is_empty() {
+            return Ok((self.no_data(response)?, Outcome::NoData));
+        }
 
         // The owner name echoes the question verbatim: the same bytes, the same
         // casing (RFC 4343), and any shadow-domain suffix that was stripped for
         // the lookup. A resolver that asked for `x.cluster.local.h3.` must be
         // answered for that name, not for the name we keyed on internally.
-        let rdata = RData::HTTPS(HTTPS(SVCB::new(
-            SVC_PRIORITY,
-            Name::root(),
-            vec![(
-                SvcParamKey::Alpn,
-                SvcParamValue::Alpn(Alpn(record.alpn.to_wire())),
-            )],
-        )));
-        response.add_answer(Record::from_rdata(query.name().clone(), record.ttl, rdata));
+        for binding in rrset {
+            let svcb = binding.to_wire()?;
+            let rdata = match binding_type {
+                BindingType::Https => RData::HTTPS(HTTPS(svcb)),
+                BindingType::Svcb => RData::SVCB(svcb),
+            };
+            response.add_answer(Record::from_rdata(query.name().clone(), record.ttl, rdata));
+        }
 
+        // Additional-section addresses are an optimisation (RFC 9460 §4.2), so
+        // they are dropped rather than pushing the response past the client's
+        // buffer: 512 bytes without EDNS, else the clamped size `echo_edns`
+        // advertised. The common case encodes once.
+        //
+        // An answer section that is too big by itself is sent whole. The
+        // controller cannot tell a UDP client from a TCP one through gRPC, and
+        // CoreDNS's server wraps every reply in a ScrubWriter that truncates
+        // to the client's actual buffer and sets TC; setting TC here would
+        // also truncate the TCP retry, which reaches us the same way.
+        for (target, address) in &record.additional {
+            let owner = if *target == name {
+                query.name().clone()
+            } else {
+                Name::from_ascii(target.as_str())?
+            };
+            let rdata = match address {
+                IpAddr::V4(v4) => RData::A(A(*v4)),
+                IpAddr::V6(v6) => RData::AAAA(AAAA(*v6)),
+            };
+            response.add_additional(Record::from_rdata(owner, record.ttl, rdata));
+        }
+
+        let full = response.to_vec()?;
+        if record.additional.is_empty() || full.len() <= usize::from(response.max_payload()) {
+            return Ok((full, Outcome::Answered));
+        }
+        response.additionals.clear();
         Ok((response.to_vec()?, Outcome::Answered))
     }
 
@@ -229,7 +257,7 @@ impl Responder {
     /// outside our zone. Returns `None` for names we are not authoritative for,
     /// including names that are not valid DNS names at all.
     fn lookup_key(&self, name: &Name) -> Option<Fqdn> {
-        let parsed = Fqdn::parse(&name.to_string()).ok()?;
+        let parsed = Fqdn::parse(&presentation(name)).ok()?;
 
         let stripped = match self.shadow_suffix.as_deref() {
             Some(suffix) => parsed.strip_shadow_suffix(suffix).unwrap_or(parsed),
@@ -252,6 +280,34 @@ impl Responder {
         ));
         Ok(response.to_vec()?)
     }
+}
+
+/// Renders `name` in presentation form, as `Name`'s `Display` does.
+///
+/// The hot path: a query name is almost always plain hostname bytes, which
+/// need no escaping, so they are joined directly — `Display` goes through a
+/// formatter and per-byte escape checks, about 15% of a whole query. Any other
+/// byte takes `Display`, so the result is identical either way.
+fn presentation(name: &Name) -> String {
+    let plain = |label: &[u8]| {
+        label
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    };
+    if !name.is_fqdn() || !name.iter().all(plain) {
+        return name.to_string();
+    }
+
+    let mut out = String::with_capacity(name.len());
+    for label in name {
+        // Checked above: every byte is ASCII.
+        out.extend(label.iter().map(|&byte| char::from(byte)));
+        out.push('.');
+    }
+    if out.is_empty() {
+        out.push('.');
+    }
+    out
 }
 
 /// Builds a `FORMERR` response, salvaging the request ID if possible.
@@ -322,8 +378,11 @@ pub fn encode_query(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hickory_proto::rr::rdata::svcb::{Alpn, SvcParamKey, SvcParamValue};
+
     use crate::alpn::AlpnList;
-    use crate::model::{H3Record, OwnerKey, RecordKind, RecordSet, TtlPolicy};
+    use crate::model::{OwnerKey, RecordKind, RecordSet, SvcRecord, TtlPolicy};
+    use crate::svcb::parse_rrsets;
 
     fn zone() -> Fqdn {
         Fqdn::parse("cluster.local").unwrap()
@@ -335,7 +394,7 @@ mod tests {
         for (name, kind) in entries {
             desired.insert(
                 Fqdn::parse(name).unwrap(),
-                H3Record::new(
+                SvcRecord::new(
                     AlpnList::parse("h3,h2").unwrap(),
                     *kind,
                     &TtlPolicy::default(),
@@ -415,7 +474,7 @@ mod tests {
         let RData::HTTPS(https) = &record.data else {
             panic!("expected an HTTPS record");
         };
-        assert_eq!(https.svc_priority, SVC_PRIORITY);
+        assert_eq!(https.svc_priority, 1);
         assert_eq!(https.target_name, Name::root());
     }
 
@@ -762,5 +821,131 @@ mod tests {
         assert_eq!(Outcome::Refused.as_str(), "refused");
         assert_eq!(Outcome::FormatError.as_str(), "formerr");
         assert_eq!(Outcome::NotImplemented.as_str(), "notimp");
+    }
+
+    /// A responder over one entry built from annotation-style text.
+    fn responder_with(name: &str, https: &str, svcb: &str, additional: &[&str]) -> Responder {
+        let service = Fqdn::parse("api.prod.svc.cluster.local.").unwrap();
+        let mut desired = RecordSet::new();
+        for (binding_type, text) in [(BindingType::Https, https), (BindingType::Svcb, svcb)] {
+            for (owner, rrset) in parse_rrsets(text, binding_type, &service).unwrap() {
+                desired
+                    .entry(owner)
+                    .or_insert_with(|| {
+                        SvcRecord::empty(RecordKind::ClusterIp, &TtlPolicy::default())
+                    })
+                    .rrset_mut(binding_type)
+                    .extend(rrset);
+            }
+        }
+        let entry = desired.get_mut(&Fqdn::parse(name).unwrap()).unwrap();
+        entry.additional = additional
+            .iter()
+            .map(|address| (service.clone(), address.parse().unwrap()))
+            .collect();
+
+        let store = Arc::new(RecordStore::new());
+        store.apply(&OwnerKey::new("prod", "api"), desired);
+        Responder::new(store, zone(), 5, None).unwrap()
+    }
+
+    #[test]
+    fn answers_svcb_queries_at_attrleaf_names() {
+        let responder = responder_with(
+            "_853._dns.api.prod.svc.cluster.local.",
+            "",
+            "_853._dns 1 api.prod.svc.cluster.local. alpn=dot",
+            &[],
+        );
+        let (message, outcome) = ask(
+            &responder,
+            "_853._DNS.api.prod.svc.cluster.local.",
+            RecordType::SVCB,
+        );
+        assert_eq!(outcome, Outcome::Answered);
+        let RData::SVCB(svcb) = &message.answers[0].data else {
+            panic!("expected an SVCB record");
+        };
+        assert_eq!(svcb.svc_priority, 1);
+        assert_eq!(svcb.target_name.to_string(), "api.prod.svc.cluster.local.");
+        assert_eq!(
+            message.answers[0].name.to_string(),
+            "_853._DNS.api.prod.svc.cluster.local."
+        );
+
+        // The same name has no HTTPS RRset.
+        let (_, outcome) = ask(
+            &responder,
+            "_853._dns.api.prod.svc.cluster.local.",
+            RecordType::HTTPS,
+        );
+        assert_eq!(outcome, Outcome::NoData);
+    }
+
+    #[test]
+    fn returns_every_record_of_a_service_mode_rrset_with_additional_addresses() {
+        let responder = responder_with(
+            "api.prod.svc.cluster.local.",
+            "1 . alpn=h3 ipv4hint=10.0.0.1\n2 backup.example.com. alpn=h2",
+            "",
+            &["10.0.0.1", "fd00::1"],
+        );
+        let (message, outcome) = ask(&responder, "api.prod.svc.cluster.local.", RecordType::HTTPS);
+        assert_eq!(outcome, Outcome::Answered);
+        assert_eq!(message.answers.len(), 2);
+        assert_eq!(message.additionals.len(), 2);
+        assert!(matches!(message.additionals[0].data, RData::A(_)));
+        assert!(matches!(message.additionals[1].data, RData::AAAA(_)));
+        assert_eq!(message.additionals[0].ttl, 30);
+
+        // An SVCB query for a name with only HTTPS records is NODATA.
+        let (_, outcome) = ask(&responder, "api.prod.svc.cluster.local.", RecordType::SVCB);
+        assert_eq!(outcome, Outcome::NoData);
+    }
+
+    #[test]
+    fn serves_alias_mode() {
+        let responder = responder_with("api.prod.svc.cluster.local.", "0 lb.example.net.", "", &[]);
+        let (message, _) = ask(&responder, "api.prod.svc.cluster.local.", RecordType::HTTPS);
+        let RData::HTTPS(https) = &message.answers[0].data else {
+            panic!("expected an HTTPS record");
+        };
+        assert_eq!(https.svc_priority, 0);
+        assert_eq!(https.target_name.to_string(), "lb.example.net.");
+        assert!(https.svc_params.is_empty());
+        assert!(message.additionals.is_empty());
+    }
+
+    #[test]
+    fn additional_records_are_dropped_rather_than_overflow_the_buffer() {
+        let addresses: Vec<String> = (1..=40).map(|i| format!("fd00::{i:x}")).collect();
+        let addresses: Vec<&str> = addresses.iter().map(String::as_str).collect();
+        let responder =
+            responder_with("api.prod.svc.cluster.local.", "1 . alpn=h3", "", &addresses);
+        let (message, outcome) = ask(&responder, "api.prod.svc.cluster.local.", RecordType::HTTPS);
+        assert_eq!(outcome, Outcome::Answered);
+        assert_eq!(message.answers.len(), 1);
+        assert!(
+            message.additionals.is_empty(),
+            "40 AAAA records exceed 512 bytes"
+        );
+    }
+
+    #[test]
+    fn presentation_matches_display_for_plain_and_escaped_names() {
+        for raw in [
+            ".",
+            "api.prod.svc.cluster.local.",
+            "_853._dns.api.prod.svc.cluster.local.",
+            "API.Prod.svc.cluster.local.",
+            "web-0.api.prod.svc.cluster.local.",
+        ] {
+            let name = Name::from_ascii(raw).unwrap();
+            assert_eq!(presentation(&name), name.to_string(), "{raw}");
+        }
+        let odd = Name::from_labels([&b"a.b"[..], b"c d", b"\xff"]).unwrap();
+        assert_eq!(presentation(&odd), odd.to_string());
+        let relative = Name::from_ascii("api.prod").unwrap();
+        assert_eq!(presentation(&relative), relative.to_string());
     }
 }

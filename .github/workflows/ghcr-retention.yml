@@ -1,0 +1,134 @@
+name: GHCR retention
+
+# GHCR has no per-image TTL, so retention has to be swept rather than declared.
+#
+# The policy:
+#
+#   untagged    deleted once older than RETENTION_HOURS (1 day). These are
+#               digests left behind when a tag moves: re-pushing a version tag,
+#               or a manual push. `main` builds never end up here, since each
+#               also carries an immutable `sha-<short>` tag.
+#   pr-<n>      deleted on the same schedule. CI never publishes pull requests
+#               (they are built and scanned only), so this only sweeps images
+#               from before that policy or pushed by hand.
+#   everything  kept forever: `latest`, `main`, `sha-*`, and every semver tag
+#
+# `actions/delete-package-versions` cannot express this: it retains by count
+# (`min-versions-to-keep`), never by age. So the sweep talks to the packages
+# API directly.
+
+on:
+  schedule:
+    # Daily, at an arbitrary minute rather than on the hour — scheduled runs
+    # queue behind everything else GitHub fires at :00.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "List what would be deleted without deleting it"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ghcr-retention
+  cancel-in-progress: false
+
+jobs:
+  expire:
+    name: Expire untagged images
+    runs-on: ubuntu-latest
+    env:
+      OWNER: rohithprakash
+      PACKAGE: svcb-discovery-controller
+      RETENTION_HOURS: "24"
+      DRY_RUN: ${{ inputs.dry_run || 'false' }}
+      # GITHUB_TOKEN can administer a package that has granted this repository
+      # access, which happens automatically for an image published by this
+      # workflow carrying an `org.opencontainers.image.source` label pointing
+      # back here. If GitHub ever refuses it, set a GHCR_CLEANUP_TOKEN secret
+      # holding a PAT with `read:packages` and `delete:packages` and this
+      # picks it up with no other change.
+      GH_TOKEN: ${{ secrets.GHCR_CLEANUP_TOKEN || secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Sweep expired versions
+        run: |
+          set -euo pipefail
+
+          if ! gh api "/users/${OWNER}/packages/container/${PACKAGE}" >/dev/null 2>&1; then
+            echo "package ${OWNER}/${PACKAGE} does not exist yet; nothing to sweep"
+            exit 0
+          fi
+
+          # `--jq '.[]'` rather than a plain `--paginate`: paginating an array
+          # response otherwise emits one JSON array per page, concatenated,
+          # which is not parseable as a single document. Streaming one object
+          # per line sidesteps that.
+          gh api --paginate --jq '.[]' \
+            "/users/${OWNER}/packages/container/${PACKAGE}/versions?per_page=100" \
+            > versions.jsonl
+
+          # Select by age *and* by tag. A version is only deletable when every
+          # tag it carries is a `pr-<n>` tag, or it carries none at all: one
+          # digest can hold several tags, and a PR whose head happens to match
+          # main would otherwise take the `main` tag down with it.
+          python3 - <<'PY' > expired.txt
+          import json, os, re
+          from datetime import datetime, timedelta, timezone
+
+          cutoff = datetime.now(timezone.utc) - timedelta(
+              hours=float(os.environ["RETENTION_HOURS"])
+          )
+          pr_tag = re.compile(r"^pr-\d+$")
+
+          with open("versions.jsonl", encoding="utf-8") as handle:
+              for line in handle:
+                  line = line.strip()
+                  if not line:
+                      continue
+                  version = json.loads(line)
+                  tags = version.get("metadata", {}).get("container", {}).get("tags", [])
+                  if tags and not all(pr_tag.match(tag) for tag in tags):
+                      continue
+                  # `Z` is only accepted by fromisoformat from 3.11 onwards.
+                  updated = datetime.fromisoformat(
+                      version["updated_at"].replace("Z", "+00:00")
+                  )
+                  if updated >= cutoff:
+                      continue
+                  label = ",".join(tags) if tags else "<untagged>"
+                  print(f'{version["id"]} {updated.isoformat()} {label}')
+          PY
+
+          count="$(wc -l < expired.txt)"
+          total="$(wc -l < versions.jsonl)"
+          echo "${total} versions in the package, ${count} past retention"
+
+          if [ "${count}" -eq 0 ]; then
+            echo "nothing to do" >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+
+          {
+            echo "### GHCR retention"
+            echo
+            echo "${count} of ${total} versions past ${RETENTION_HOURS}h (dry run: ${DRY_RUN})"
+            echo
+            echo '```'
+            cat expired.txt
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          if [ "${DRY_RUN}" = "true" ]; then
+            echo "dry run; deleting nothing"
+            exit 0
+          fi
+
+          while read -r id updated label; do
+            echo "deleting ${id} (${label}, last updated ${updated})"
+            gh api -X DELETE \
+              "/users/${OWNER}/packages/container/${PACKAGE}/versions/${id}"
+          done < expired.txt

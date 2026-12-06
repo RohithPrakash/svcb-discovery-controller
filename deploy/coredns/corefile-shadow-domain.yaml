@@ -1,7 +1,7 @@
 # CoreDNS configuration — ALTERNATE ("shadow domain"). NOT the default.
 #
 # Preserved so the design stays reviewable, and supported by the controller:
-# run it with `--shadow-suffix=h3` (or `H3_SHADOW_SUFFIX=h3`) and the controller
+# run it with `--shadow-suffix=h3` (or `SVCB_SHADOW_SUFFIX=h3`) and the controller
 # strips the trailing `.h3.` label before looking the name up.
 #
 # Known limitation
@@ -36,9 +36,14 @@ data:
         }
         ready
 
-        # The interceptor: catches only type 65 for cluster.local, appends a
-        # hidden ".h3." suffix and returns a CNAME.
+        # The interceptor: catches only types 65 (HTTPS) and 64 (SVCB) for
+        # cluster.local, appends a hidden ".h3." suffix and returns a CNAME.
         template IN HTTPS cluster.local {
+            match "^(.*)$"
+            answer "{{ .Name }} 5 IN CNAME {{ .Name }}h3."
+            fallthrough
+        }
+        template IN SVCB cluster.local {
             match "^(.*)$"
             answer "{{ .Name }} 5 IN CNAME {{ .Name }}h3."
             fallthrough

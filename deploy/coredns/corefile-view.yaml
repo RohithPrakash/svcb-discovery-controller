@@ -2,10 +2,10 @@
 #
 # Why a separate server block at all
 # ----------------------------------
-# The `kubernetes` plugin does not answer type-65 (HTTPS) queries, and it does
-# not fall through for them either. In `plugin/kubernetes/handler.go`, an HTTPS
-# query lands in the `default:` arm, which performs a fake `A` lookup purely to
-# distinguish NODATA from NXDOMAIN. When the Service exists, `records` is empty
+# The `kubernetes` plugin does not answer type-65 (HTTPS) or type-64 (SVCB)
+# queries, and it does not fall through for them either. In
+# `plugin/kubernetes/handler.go`, such a query lands in the `default:` arm,
+# which performs a fake `A` lookup purely to distinguish NODATA from NXDOMAIN. When the Service exists, `records` is empty
 # and the handler returns `BackendError(..., RcodeSuccess, ...)` — an
 # authoritative NODATA that ends the plugin chain *without* consulting
 # `fallthrough`. So adding `fallthrough` to the `kubernetes` plugin does not
@@ -13,8 +13,8 @@
 #
 # The `view` plugin solves this at the level above. Server blocks that share a
 # zone and port are evaluated top to bottom, and the first block whose view
-# expression matches handles the query. Routing on `type() == 'HTTPS'` sends
-# type-65 queries to the controller and leaves every other type on the normal
+# expression matches handles the query. Routing on the query type sends both
+# RFC 9460 types to the controller and leaves every other type on the normal
 # path, before the `kubernetes` plugin ever runs.
 #
 # Applying
@@ -36,7 +36,7 @@ data:
     # shadows it, because the catch-all matches every query.
     #
     # The expression is scoped to `svc.cluster.local` as well as to the type, so
-    # that HTTPS queries for external names never enter this block
+    # that HTTPS and SVCB queries for external names never enter this block
     # and fall through to `forward` in BLOCK 2 as they should.
     #
     # Backslashes in the regex are doubled. The Caddyfile lexer consumes one
@@ -46,7 +46,7 @@ data:
     .:53 {
         errors
         view h3 {
-            expr type() == 'HTTPS' && name() matches '\\.svc\\.cluster\\.local\\.$'
+            expr (type() == 'HTTPS' || type() == 'SVCB') && name() matches '\\.svc\\.cluster\\.local\\.$'
         }
     # The upstream is an IP, not a name. CoreDNS's `grpc` plugin parses this
     # with `parse.HostPortOrFile`, which accepts an IP address, a `unix://`

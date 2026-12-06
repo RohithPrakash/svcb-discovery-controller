@@ -9,7 +9,9 @@ use std::net::SocketAddr;
 
 use clap::{Parser, ValueEnum};
 
-use crate::derive::{DEFAULT_ALPN_ANNOTATION, DeriveContext};
+use crate::derive::{
+    DEFAULT_ALPN_ANNOTATION, DEFAULT_HTTPS_ANNOTATION, DEFAULT_SVCB_ANNOTATION, DeriveContext,
+};
 use crate::fqdn::Fqdn;
 use crate::model::TtlPolicy;
 
@@ -24,45 +26,53 @@ pub enum LogFormat {
 
 /// Runtime configuration for the controller.
 #[derive(Debug, Clone, Parser)]
-#[command(name = "h3-discovery-controller", version, about, long_about = None)]
+#[command(name = "svcb-discovery-controller", version, about, long_about = None)]
 pub struct Config {
     /// The cluster's DNS domain.
     #[arg(
         long,
-        env = "H3_CLUSTER_DOMAIN",
+        env = "SVCB_CLUSTER_DOMAIN",
         default_value = "cluster.local",
         value_parser = parse_fqdn
     )]
     pub cluster_domain: Fqdn,
 
     /// Annotation key that explicitly enables HTTP/3 discovery.
-    #[arg(long, env = "H3_ALPN_ANNOTATION", default_value = DEFAULT_ALPN_ANNOTATION)]
+    #[arg(long, env = "SVCB_ALPN_ANNOTATION", default_value = DEFAULT_ALPN_ANNOTATION)]
     pub alpn_annotation: String,
+
+    /// Annotation key holding RFC 9460 presentation-format `HTTPS` records.
+    #[arg(long, env = "SVCB_HTTPS_ANNOTATION", default_value = DEFAULT_HTTPS_ANNOTATION)]
+    pub https_annotation: String,
+
+    /// Annotation key holding RFC 9460 presentation-format `SVCB` records.
+    #[arg(long, env = "SVCB_SVCB_ANNOTATION", default_value = DEFAULT_SVCB_ANNOTATION)]
+    pub svcb_annotation: String,
 
     /// Restrict the watch to these namespaces. Watches all namespaces if unset.
     ///
     /// Repeatable, and comma-separated so a single environment variable can
     /// carry a list: `--namespace prod --namespace staging`, `--namespace
-    /// prod,staging` and `H3_NAMESPACE=prod,staging` are equivalent.
+    /// prod,staging` and `SVCB_NAMESPACE=prod,staging` are equivalent.
     ///
     /// Each namespace gets its own watch stream and its own reflector cache — a
     /// reflector `Writer` cannot be shared between streams — so keep the list to
     /// the namespaces that actually run HTTP/3 workloads. Restricting the watch
     /// does *not* by itself restrict RBAC; see `deploy/overlays/namespaced` for
     /// the Role-based install that matches.
-    #[arg(long = "namespace", env = "H3_NAMESPACE", value_delimiter = ',')]
+    #[arg(long = "namespace", env = "SVCB_NAMESPACE", value_delimiter = ',')]
     pub namespaces: Vec<String>,
 
     /// TTL for `ClusterIP` Service records, in seconds.
-    #[arg(long, env = "H3_TTL_CLUSTER_IP", default_value_t = 30)]
+    #[arg(long, env = "SVCB_TTL_CLUSTER_IP", default_value_t = 30)]
     pub ttl_cluster_ip: u32,
 
     /// TTL for headless and per-endpoint records, in seconds.
-    #[arg(long, env = "H3_TTL_HEADLESS", default_value_t = 5)]
+    #[arg(long, env = "SVCB_TTL_HEADLESS", default_value_t = 5)]
     pub ttl_headless: u32,
 
     /// TTL applied to negative (NODATA) answers, in seconds.
-    #[arg(long, env = "H3_TTL_NEGATIVE", default_value_t = 5)]
+    #[arg(long, env = "SVCB_TTL_NEGATIVE", default_value_t = 5)]
     pub ttl_negative: u32,
 
     /// Shadow-domain label to strip from incoming query names.
@@ -70,23 +80,30 @@ pub struct Config {
     /// Leave unset for the `view`-based CoreDNS configuration, which is the
     /// shipped default. Set to `h3` for the alternate `template`-based
     /// configuration, which rewrites the query name before proxying.
-    #[arg(long, env = "H3_SHADOW_SUFFIX")]
+    #[arg(long, env = "SVCB_SHADOW_SUFFIX")]
     pub shadow_suffix: Option<String>,
 
     /// Address for the gRPC server CoreDNS proxies to.
-    #[arg(long, env = "H3_GRPC_ADDR", default_value = "0.0.0.0:8053")]
+    #[arg(long, env = "SVCB_GRPC_ADDR", default_value = "0.0.0.0:8053")]
     pub grpc_addr: SocketAddr,
 
+    /// Seconds to keep serving after `SIGTERM`, with readiness already
+    /// failing, before the servers stop. Gives kube-proxy and CoreDNS time to
+    /// move to another replica; keep it below the pod's termination grace
+    /// period minus five seconds of shutdown grace.
+    #[arg(long, env = "SVCB_DRAIN_DELAY", default_value_t = 5)]
+    pub drain_delay: u64,
+
     /// Address for the health and metrics server.
-    #[arg(long, env = "H3_HTTP_ADDR", default_value = "0.0.0.0:8080")]
+    #[arg(long, env = "SVCB_HTTP_ADDR", default_value = "0.0.0.0:8080")]
     pub http_addr: SocketAddr,
 
     /// Log output format.
-    #[arg(long, env = "H3_LOG_FORMAT", value_enum, default_value_t = LogFormat::Json)]
+    #[arg(long, env = "SVCB_LOG_FORMAT", value_enum, default_value_t = LogFormat::Json)]
     pub log_format: LogFormat,
 
     /// Tracing filter directives, in `RUST_LOG` syntax.
-    #[arg(long, env = "H3_LOG_FILTER", default_value = "info")]
+    #[arg(long, env = "SVCB_LOG_FILTER", default_value = "info")]
     pub log_filter: String,
 }
 
@@ -125,6 +142,8 @@ impl Config {
         DeriveContext {
             cluster_domain: self.cluster_domain.clone(),
             annotation: self.alpn_annotation.clone(),
+            https_annotation: self.https_annotation.clone(),
+            svcb_annotation: self.svcb_annotation.clone(),
             ttl: self.ttl_policy(),
         }
     }
@@ -147,7 +166,7 @@ mod tests {
     /// this crate's own flags set; the environment fallback is covered by
     /// `clap`'s own test suite.
     fn parse(args: &[&str]) -> Config {
-        Config::parse_from(std::iter::once("h3-discovery-controller").chain(args.iter().copied()))
+        Config::parse_from(std::iter::once("svcb-discovery-controller").chain(args.iter().copied()))
     }
 
     #[test]
@@ -161,6 +180,8 @@ mod tests {
 
         assert_eq!(config.cluster_domain.as_str(), "cluster.local.");
         assert_eq!(config.alpn_annotation, "dns.k8s.io/alpn");
+        assert_eq!(config.https_annotation, "dns.k8s.io/https");
+        assert_eq!(config.svcb_annotation, "dns.k8s.io/svcb");
         assert_eq!(config.ttl_cluster_ip, 30);
         assert_eq!(config.ttl_headless, 5);
         assert_eq!(config.grpc_addr.port(), 8053);
@@ -188,6 +209,10 @@ mod tests {
             "K8s.Internal",
             "--alpn-annotation",
             "example.com/alpn",
+            "--https-annotation",
+            "example.com/https",
+            "--svcb-annotation",
+            "example.com/svcb",
             "--ttl-headless",
             "1",
         ]);
@@ -195,14 +220,19 @@ mod tests {
 
         assert_eq!(context.cluster_domain.as_str(), "k8s.internal.");
         assert_eq!(context.annotation, "example.com/alpn");
+        assert_eq!(context.https_annotation, "example.com/https");
+        assert_eq!(context.svcb_annotation, "example.com/svcb");
         assert_eq!(context.ttl.headless, 1);
     }
 
     #[test]
     fn an_invalid_cluster_domain_is_rejected() {
-        let error =
-            Config::try_parse_from(["h3-discovery-controller", "--cluster-domain", "not..valid"])
-                .unwrap_err();
+        let error = Config::try_parse_from([
+            "svcb-discovery-controller",
+            "--cluster-domain",
+            "not..valid",
+        ])
+        .unwrap_err();
 
         assert!(error.to_string().contains("DNS label"));
     }
@@ -210,7 +240,7 @@ mod tests {
     #[test]
     fn an_invalid_listen_address_is_rejected() {
         assert!(
-            Config::try_parse_from(["h3-discovery-controller", "--grpc-addr", "not-an-addr"])
+            Config::try_parse_from(["svcb-discovery-controller", "--grpc-addr", "not-an-addr"])
                 .is_err()
         );
     }
@@ -278,7 +308,7 @@ mod tests {
             LogFormat::Pretty
         );
         assert!(
-            Config::try_parse_from(["h3-discovery-controller", "--log-format", "xml"]).is_err()
+            Config::try_parse_from(["svcb-discovery-controller", "--log-format", "xml"]).is_err()
         );
     }
 
@@ -286,5 +316,11 @@ mod tests {
     fn the_negative_ttl_is_configurable() {
         assert_eq!(parse(&[]).ttl_negative, 5);
         assert_eq!(parse(&["--ttl-negative", "30"]).ttl_negative, 30);
+    }
+
+    #[test]
+    fn the_drain_delay_is_configurable() {
+        assert_eq!(parse(&[]).drain_delay, 5);
+        assert_eq!(parse(&["--drain-delay", "0"]).drain_delay, 0);
     }
 }

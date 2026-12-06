@@ -14,6 +14,9 @@ use std::fmt;
 
 use crate::error::ConfigError;
 
+/// Maximum length of one ALPN protocol identifier (RFC 7301 §3.1).
+pub const MAX_ALPN_LEN: usize = 255;
+
 /// The HTTP/3 ALPN identifier (RFC 9114 §3.1).
 pub const H3: &str = "h3";
 
@@ -50,7 +53,7 @@ impl AlpnProtocol {
             return Err(ConfigError::EmptyAlpnProtocol { position });
         }
 
-        if raw.len() > 255 {
+        if raw.len() > MAX_ALPN_LEN {
             return Err(ConfigError::AlpnProtocolTooLong {
                 protocol: raw.chars().take(64).collect(),
                 length: raw.len(),

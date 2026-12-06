@@ -1,10 +1,10 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: h3-discovery-controller
+  name: svcb-discovery-controller
   namespace: kube-system
   labels:
-    app.kubernetes.io/name: h3-discovery-controller
+    app.kubernetes.io/name: svcb-discovery-controller
     app.kubernetes.io/component: controller
 spec:
   # Two replicas, and deliberately *not* leader-elected. The controller holds no
@@ -15,7 +15,7 @@ spec:
   revisionHistoryLimit: 3
   selector:
     matchLabels:
-      app.kubernetes.io/name: h3-discovery-controller
+      app.kubernetes.io/name: svcb-discovery-controller
   strategy:
     type: RollingUpdate
     rollingUpdate:
@@ -24,14 +24,14 @@ spec:
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: h3-discovery-controller
+        app.kubernetes.io/name: svcb-discovery-controller
         app.kubernetes.io/component: controller
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/port: "8080"
         prometheus.io/path: /metrics
     spec:
-      serviceAccountName: h3-discovery-controller
+      serviceAccountName: svcb-discovery-controller
       # DNS resolution for this pod must not depend on the DNS path it serves.
       dnsPolicy: Default
       priorityClassName: system-cluster-critical
@@ -49,19 +49,19 @@ spec:
           whenUnsatisfiable: ScheduleAnyway
           labelSelector:
             matchLabels:
-              app.kubernetes.io/name: h3-discovery-controller
+              app.kubernetes.io/name: svcb-discovery-controller
       containers:
         - name: controller
-          image: ghcr.io/rohithprakash/h3-discovery-controller:0.2.0
+          image: ghcr.io/rohithprakash/svcb-discovery-controller:0.2.0
           imagePullPolicy: IfNotPresent
           args:
             - --cluster-domain=cluster.local
             - --grpc-addr=0.0.0.0:8053
             - --http-addr=0.0.0.0:8080
           env:
-            - name: H3_LOG_FORMAT
+            - name: SVCB_LOG_FORMAT
               value: json
-            - name: H3_LOG_FILTER
+            - name: SVCB_LOG_FILTER
               value: info
           ports:
             - name: grpc

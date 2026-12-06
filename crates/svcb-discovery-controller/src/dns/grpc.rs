@@ -95,7 +95,7 @@ mod tests {
     use crate::dns::codec::encode_query;
     use crate::fqdn::Fqdn;
     use crate::metrics::Metrics;
-    use crate::model::{H3Record, OwnerKey, RecordKind, RecordSet, TtlPolicy};
+    use crate::model::{OwnerKey, RecordKind, RecordSet, SvcRecord, TtlPolicy};
     use crate::state::RecordStore;
 
     fn handler() -> (DnsServiceHandler, SharedMetrics) {
@@ -103,7 +103,7 @@ mod tests {
         let mut desired = RecordSet::new();
         desired.insert(
             Fqdn::parse("api.prod.svc.cluster.local").unwrap(),
-            H3Record::new(
+            SvcRecord::new(
                 AlpnList::parse("h3,h2").unwrap(),
                 RecordKind::ClusterIp,
                 &TtlPolicy::default(),
@@ -140,7 +140,7 @@ mod tests {
         assert!(
             rendered
                 .lines()
-                .any(|line| line == "h3_dns_queries_total{outcome=\"answered\"} 1")
+                .any(|line| line == "svcb_dns_queries_total{outcome=\"answered\"} 1")
         );
     }
 
@@ -165,7 +165,7 @@ mod tests {
         assert!(
             rendered
                 .lines()
-                .any(|line| line == "h3_dns_queries_total{outcome=\"formerr\"} 1")
+                .any(|line| line == "svcb_dns_queries_total{outcome=\"formerr\"} 1")
         );
     }
 
@@ -184,11 +184,11 @@ mod tests {
         assert!(
             rendered
                 .lines()
-                .any(|line| line == "h3_dns_query_duration_seconds_count 3")
+                .any(|line| line == "svcb_dns_query_duration_seconds_count 3")
         );
         assert!(rendered.lines().any(|line| line
             == format!(
-                "h3_dns_queries_total{{outcome=\"{}\"}} 3",
+                "svcb_dns_queries_total{{outcome=\"{}\"}} 3",
                 Outcome::NoData.as_str()
             )));
     }

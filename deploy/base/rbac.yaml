@@ -5,19 +5,19 @@
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: h3-discovery-controller
+  name: svcb-discovery-controller
   namespace: kube-system
   labels:
-    app.kubernetes.io/name: h3-discovery-controller
+    app.kubernetes.io/name: svcb-discovery-controller
     app.kubernetes.io/component: controller
 automountServiceAccountToken: true
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: h3-discovery-controller
+  name: svcb-discovery-controller
   labels:
-    app.kubernetes.io/name: h3-discovery-controller
+    app.kubernetes.io/name: svcb-discovery-controller
 rules:
   - apiGroups: [""]
     resources: ["services"]
@@ -29,14 +29,14 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: h3-discovery-controller
+  name: svcb-discovery-controller
   labels:
-    app.kubernetes.io/name: h3-discovery-controller
+    app.kubernetes.io/name: svcb-discovery-controller
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: h3-discovery-controller
+  name: svcb-discovery-controller
 subjects:
   - kind: ServiceAccount
-    name: h3-discovery-controller
+    name: svcb-discovery-controller
     namespace: kube-system

@@ -1,0 +1,28 @@
+# Keeps the pinned action and crate versions from going stale. Commit subjects
+# come out as `ci(deps): …` and `build(deps): …`, which pass
+# scripts/check-commit-message.sh, and PRs target `develop` like any feature.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    target-branch: develop
+    commit-message:
+      prefix: ci
+      include: scope
+    groups:
+      all:
+        patterns: ["*"]
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    target-branch: develop
+    commit-message:
+      prefix: build
+      include: scope
+    groups:
+      all:
+        patterns: ["*"]
